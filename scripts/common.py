@@ -59,7 +59,14 @@ def stream_once(max_tokens, url, model, api_key, prompt=None):
             first_delta = None
             last_delta = None
 
-            with requests.post(url, data=json.dumps(build_request_body(model, prompt, max_tokens)), headers=build_headers(api_key), stream=True, timeout=DEFAULT_TIMEOUT) as resp:
+            with requests.post(
+                url,
+                data=json.dumps(build_request_body(model, prompt, max_tokens)),
+                headers=build_headers(api_key),
+                stream=True,
+                timeout=DEFAULT_TIMEOUT,
+            ) as resp:
+                resp.raise_for_status()
                 for raw in resp.iter_lines():
                     line = raw.decode("utf-8", "replace").strip()
                     if not line.startswith("data:"):
@@ -95,7 +102,7 @@ def stream_once(max_tokens, url, model, api_key, prompt=None):
             ct = ct_usage if ct_usage > 0 else ct_delta
             pt = pt_usage if pt_usage > 0 else count_tokens(prompt)
             return ttft, pt, ct, total, first_delta, last_delta
-        except (requests.exceptions.RequestException) as e:
+        except requests.exceptions.RequestException as e:
             last_error = e
             if attempt < RETRY_COUNT:
                 wait = 2**attempt
