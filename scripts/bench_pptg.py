@@ -38,10 +38,10 @@ def parse_args(argv=None):
 
 
 def build_prompt(ctx_tokens):
-    """Build a filler prompt approximating ctx_tokens, with random suffix to defeat cache."""
+    """Build a filler prompt approximating ctx_tokens, with a random prefix to defeat prefix caching."""
     filler = "Word. " * (ctx_tokens // 6)
-    suffix = f"-seed-{random.randint(0, 100000)}"
-    return f"Here is a long context: {filler}{suffix}"
+    prefix = f"-seed-{random.randint(0, 100000)}"
+    return f"{prefix} Here is a long context: {filler}"
 
 
 def calc_rates(ttft, pt, ct, first_delta, last_delta, total):
