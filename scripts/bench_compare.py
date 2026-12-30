@@ -31,7 +31,7 @@ from urllib.parse import quote, urlparse
 import requests
 
 # Add scripts dir to path so we can import common
-sys.path.insert(0, os.path.join(os.path.dirname(__file__)))
+sys.path.insert(0, str(Path(__file__).parent))
 import common
 
 # ---------------------------------------------------------------------------
@@ -68,6 +68,7 @@ URL_KEYS = ("url", "baseURL", "base_url", "endpoint")
 
 CSV_COLUMNS = [
     "run_id",
+    "bench_id",
     "device",
     "provider",
     "model",
@@ -82,7 +83,7 @@ CSV_COLUMNS = [
 ]
 
 SCHEMA_VERSION = "1"
-DEFAULT_CSV_PATH = "~/Documents/coding/benchmarks.csv"
+DEFAULT_CSV_PATH = str(Path(__file__).resolve().parent.parent / "model-provider-benchmarks.csv")
 DEFAULT_AUTO_SELECT_SECONDS = 0.0
 QUICK_DECODE_TOKENS = 200
 
@@ -976,8 +977,33 @@ def format_table(results):
     return "\n".join(lines)
 
 
+def _max_bench_number(rows):
+    """Highest numeric suffix among bench-NNN ids (supports legacy run_id values)."""
+    max_num = 0
+    for r in rows:
+        for key in ("bench_id", "run_id"):
+            m = re.match(r"bench-(\d+)", str(r.get(key, "") or ""))
+            if m:
+                max_num = max(max_num, int(m.group(1)))
+    return max_num
+
+
+def _max_run_id(rows):
+    """Highest integer run_id (ignores legacy bench-NNN values)."""
+    max_id = 0
+    for r in rows:
+        value = str(r.get("run_id", "") or "").strip()
+        if value.isdigit():
+            max_id = max(max_id, int(value))
+    return max_id
+
+
 def write_csv_rows(results, csv_path=DEFAULT_CSV_PATH):
-    """Append CSV rows to benchmarks.csv. One row per provider result."""
+    """Append CSV rows to model-provider-benchmarks.csv.
+
+    One call is one benchmark run: every row written by the call shares a new
+    integer run_id, and each row gets its own unique bench_id (bench-NNN).
+    """
     path = os.path.expanduser(csv_path)
     directory = os.path.dirname(path)
     if directory:
@@ -995,12 +1021,8 @@ def write_csv_rows(results, csv_path=DEFAULT_CSV_PATH):
             existing_rows = []
             existing_keys = []
 
-    # Find max run number
-    max_num = 0
-    for r in existing_rows:
-        m = re.match(r"bench-(\d+)", r.get("run_id", "") or "")
-        if m:
-            max_num = max(max_num, int(m.group(1)))
+    max_bench = _max_bench_number(existing_rows)
+    run_id = _max_run_id(existing_rows) + 1
 
     device = _detect_device()
     now = dt.datetime.now(dt.UTC)
@@ -1010,7 +1032,8 @@ def write_csv_rows(results, csv_path=DEFAULT_CSV_PATH):
         duration = result.get("duration", 0) or 0
         new_rows.append(
             {
-                "run_id": f"bench-{max_num + i + 1:03d}",
+                "run_id": run_id,
+                "bench_id": f"bench-{max_bench + i + 1:03d}",
                 "device": device,
                 "provider": result["provider"],
                 "model": result["model"],

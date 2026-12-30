@@ -834,10 +834,11 @@ class TestOutputFormatting:
         assert rows[0]["provider"] == "mlx"
         assert rows[0]["model"] == "test-model"
         assert rows[0]["schema_version"] == "1"
-        assert rows[0]["run_id"].startswith("bench-")
+        assert rows[0]["run_id"] == "1"
+        assert rows[0]["bench_id"] == "bench-001"
 
     def test_write_csv_multiple_rows(self, tmp_path):
-        """Multiple providers in one run get sequential run_ids."""
+        """Multiple providers in one run share run_id and get sequential bench_ids."""
         csv_file = tmp_path / "benchmarks.csv"
         results = [
             {
@@ -866,8 +867,10 @@ class TestOutputFormatting:
             rows = list(csv.DictReader(f))
 
         assert [r["provider"] for r in rows] == ["mlx", "vllm"]
-        assert rows[0]["run_id"] == "bench-001"
-        assert rows[1]["run_id"] == "bench-002"
+        assert rows[0]["run_id"] == "1"
+        assert rows[1]["run_id"] == "1"
+        assert rows[0]["bench_id"] == "bench-001"
+        assert rows[1]["bench_id"] == "bench-002"
 
     def test_write_csv_appends_and_preserves_existing_columns(self, tmp_path):
         """Existing CSV columns are preserved and new rows append with next run_id."""
@@ -896,11 +899,12 @@ class TestOutputFormatting:
         assert "orphan_column" in fieldnames
         assert len(rows) == 2
         assert rows[0]["run_id"] == "bench-005"
-        assert rows[1]["run_id"] == "bench-006"
+        assert rows[1]["run_id"] == "1"
+        assert rows[1]["bench_id"] == "bench-006"
         assert rows[1]["provider"] == "mlx"
 
     def test_write_csv_upsert(self, tmp_path):
-        """Two separate runs append rather than overwrite."""
+        """Two separate runs append with distinct run_ids."""
         csv_file = tmp_path / "benchmarks.csv"
 
         results1 = [
@@ -935,6 +939,45 @@ class TestOutputFormatting:
         assert len(rows) == 2
         assert rows[0]["provider"] == "mlx"
         assert rows[1]["provider"] == "vllm"
+        assert rows[0]["run_id"] == "1"
+        assert rows[1]["run_id"] == "2"
+        assert rows[0]["bench_id"] == "bench-001"
+        assert rows[1]["bench_id"] == "bench-002"
+
+    def test_write_csv_continues_existing_run_and_bench_ids(self, tmp_path):
+        """Existing integer run_id and bench_id are continued."""
+        csv_file = tmp_path / "model-provider-benchmarks.csv"
+        csv_file.write_text("run_id,bench_id,device,provider,model\n4,bench-007,dev,mlx,m0\n4,bench-008,dev,vllm,m0b\n")
+
+        results = [
+            {
+                "provider": "mlx",
+                "model": "m1",
+                "warm_ttft_s": 1,
+                "avg_gen_tps": 2,
+                "pp_tokps_16k": 3,
+                "pp_tokps_32k": 4,
+                "duration": 10,
+            },
+            {
+                "provider": "llama.cpp",
+                "model": "m2",
+                "warm_ttft_s": 5,
+                "avg_gen_tps": 6,
+                "pp_tokps_16k": 7,
+                "pp_tokps_32k": 8,
+                "duration": 10,
+            },
+        ]
+
+        bc.write_csv_rows(results, str(csv_file))
+
+        with open(csv_file, newline="") as f:
+            rows = list(csv.DictReader(f))
+
+        assert len(rows) == 4
+        assert [r["run_id"] for r in rows] == ["4", "4", "5", "5"]
+        assert [r["bench_id"] for r in rows] == ["bench-007", "bench-008", "bench-009", "bench-010"]
 
     def test_detect_device(self):
         """Test device detection."""
@@ -957,6 +1000,7 @@ class TestArgParsing:
         assert args.models is None
         assert args.all is False
         assert args.out == bc.DEFAULT_CSV_PATH
+        assert args.out.endswith("model-provider-benchmarks.csv")
         assert args.timeout == bc.common.DEFAULT_TIMEOUT
         assert args.auto_select == bc.DEFAULT_AUTO_SELECT_SECONDS == 0.0
         assert args.no_scan is False
