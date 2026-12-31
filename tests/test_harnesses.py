@@ -10,14 +10,14 @@ import harnesses as h
 
 class TestAdapterRegistry:
     def test_get_adapter_known(self):
-        for name in ("opencode", "agy", "pi"):
+        for name in ("opencode", "agy", "omp", "pi"):
             assert h.get_adapter(name) is not None
 
     def test_get_adapter_unknown(self):
         assert h.get_adapter("nope") is None
 
     def test_adapters_cover_registry(self):
-        assert set(h.ADAPTERS) == {"opencode", "agy", "pi"}
+        assert set(h.ADAPTERS) == {"opencode", "agy", "omp", "pi"}
 
 
 class TestCommandBuilding:
@@ -48,8 +48,21 @@ class TestCommandBuilding:
         cmd = h.PiAdapter().build_command("qwen-35b", "", "fix it", 60, ".")
         assert "--provider" not in cmd
 
+    def test_omp_command(self):
+        cmd = h.OmpAdapter().build_command("swift-qwen4-35b-a3b", "", "fix it", 60, ".")
+        assert "--print" in cmd
+        assert "--mode" in cmd and "json" in cmd
+        assert "--no-session" in cmd
+        assert "--auto-approve" in cmd
+        assert "--model" in cmd and "swift-qwen4-35b-a3b" in cmd
+        assert cmd[-1] == "fix it"
+
+    def test_omp_command_with_provider(self):
+        cmd = h.OmpAdapter().build_command("swift-qwen4-35b-a3b", "litellm", "fix it", 60, ".")
+        assert "--provider" in cmd and "litellm" in cmd
+
     def test_empty_model_omits_model_flag(self):
-        for cls in (h.OpenCodeAdapter, h.AgyAdapter, h.PiAdapter):
+        for cls in (h.OpenCodeAdapter, h.AgyAdapter, h.OmpAdapter, h.PiAdapter):
             cmd = cls().build_command("", "", "fix it", 60, ".")
             assert "--model" not in cmd
 
@@ -72,6 +85,42 @@ class TestTelemetryParsing:
 
     def test_extract_usage_none(self):
         assert h._extract_usage("no json here") == {}
+
+    def test_extract_usage_agy_keys(self):
+        out = '{"status":"SUCCESS","usage":{"input_tokens":17608,"output_tokens":4,"thinking_tokens":0,"cache_read_tokens":9672,"total_tokens":17612}}'
+        u = h._extract_usage(out)
+        assert u["input_tokens"] == 17608
+        assert u["output_tokens"] == 4
+        assert u["cache_read"] == 9672
+
+    def test_extract_usage_pi_omp_message_end(self):
+        out = "\n".join(
+            [
+                '{"type":"message_end","message":{"role":"user","usage":null}}',
+                '{"type":"message_end","message":{"role":"assistant","usage":{"input":10,"output":5,"cacheRead":100,"reasoning":2}}}',
+                '{"type":"message_end","message":{"role":"assistant","usage":{"input":7,"output":3,"cacheRead":50,"reasoningTokens":4}}}',
+                '{"type":"turn_end","message":{"role":"assistant","usage":{"input":10,"output":5,"cacheRead":100,"reasoning":2}}}',
+            ]
+        )
+        u = h._extract_usage(out)
+        assert u["input_tokens"] == 17
+        assert u["output_tokens"] == 8
+        assert u["cache_read"] == 150
+        assert u["reasoning_tokens"] == 6
+
+    def test_extract_usage_opencode_step_finish(self):
+        out = "\n".join(
+            [
+                '{"type":"step_start"}',
+                '{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":51,"output":25,"reasoning":10,"cache":{"read":14784,"write":0}}}}',
+                '{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":4,"output":1,"reasoning":0,"cache":{"read":100,"write":0}}}}',
+            ]
+        )
+        u = h._extract_usage(out)
+        assert u["input_tokens"] == 55
+        assert u["output_tokens"] == 26
+        assert u["cache_read"] == 14884
+        assert u["reasoning_tokens"] == 10
 
 
 class TestRun:

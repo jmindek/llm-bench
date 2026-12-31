@@ -260,6 +260,10 @@ def write_csv_rows(rows, csv_path=DEFAULT_OUT):
             w.writerow(out)
 
 
+def _sum_int_col(rows, col):
+    return sum(int(r[col]) for r in rows if str(r.get(col, "")).isdigit())
+
+
 def summarize(rows):
     """Aggregate CSV rows per (harness, model)."""
     import statistics
@@ -274,8 +278,9 @@ def summarize(rows):
         runs = len(grp)
         passes = sum(1 for r in grp if str(r.get("pass")) == "True")
         wall = [float(r["wall_time_s"]) for r in grp if r.get("wall_time_s")]
-        out_tok = [int(r["output_tokens"]) for r in grp if str(r.get("output_tokens", "")).isdigit()]
-        total_out = sum(out_tok)
+        total_in = _sum_int_col(grp, "input_tokens")
+        total_out = _sum_int_col(grp, "output_tokens")
+        total_cache = _sum_int_col(grp, "cache_read")
         summary.append(
             {
                 "harness": harness,
@@ -284,7 +289,9 @@ def summarize(rows):
                 "passed": passes,
                 "success_rate": round(passes / runs, 3) if runs else 0.0,
                 "median_wall_s": round(statistics.median(wall), 2) if wall else "",
+                "total_input_tokens": total_in,
                 "total_output_tokens": total_out,
+                "total_cache_read": total_cache,
                 "pass_per_1k_out_tok": round(passes / (total_out / 1000), 3) if total_out else "",
             }
         )
@@ -302,12 +309,14 @@ def report(path):
         print("CSV is empty.", file=sys.stderr)
         return
     print(
-        f"{'harness':<10} {'model':<28} {'runs':>4} {'pass':>4} {'rate':>6} {'med_wall_s':>10} {'out_tok':>8} {'pass/1k':>8}"
+        f"{'harness':<10} {'model':<28} {'runs':>4} {'pass':>4} {'rate':>6} {'med_wall_s':>10} "
+        f"{'in_tok':>8} {'out_tok':>8} {'cache_tok':>9} {'pass/1k':>8}"
     )
     for s in summarize(rows):
         print(
             f"{s['harness']:<10} {s['model']:<28} {s['runs']:>4} {s['passed']:>4} "
-            f"{s['success_rate']:>6} {str(s['median_wall_s']):>10} {s['total_output_tokens']:>8} {str(s['pass_per_1k_out_tok']):>8}"
+            f"{s['success_rate']:>6} {str(s['median_wall_s']):>10} {s['total_input_tokens']:>8} "
+            f"{s['total_output_tokens']:>8} {s['total_cache_read']:>9} {str(s['pass_per_1k_out_tok']):>8}"
         )
 
 

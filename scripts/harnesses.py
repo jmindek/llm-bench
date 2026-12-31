@@ -6,6 +6,9 @@ captures telemetry. Invocations were verified against the installed CLIs:
   agy       agy --print=<prompt> --model <m> --output-format json
             --print-timeout <t>s --dangerously-skip-permissions
   opencode  opencode run --model provider/model --format json --auto <message>
+  omp       omp --print --mode json --no-session --no-extensions --no-skills
+            --no-rules --no-context-files --auto-approve --model <m>
+            [--provider <p>] <prompt>
   pi        pi --print --mode json --no-session --no-mcp --no-extensions
             --model <m> [--provider <p>] <prompt>
 
@@ -180,9 +183,42 @@ class PiAdapter(HarnessAdapter):
         return _extract_usage(stdout)
 
 
+class OmpAdapter(HarnessAdapter):
+    name = "omp"
+
+    def binary(self):
+        return shutil.which("omp") or "/opt/homebrew/bin/omp"
+
+    def build_command(self, model, provider, prompt, timeout, workdir):
+        # omp is a pi-family agent: --print --mode json for structured output;
+        # disable session/skills/rules/context discovery for a clean run.
+        cmd = [
+            self.binary(),
+            "--print",
+            "--mode",
+            "json",
+            "--no-session",
+            "--no-extensions",
+            "--no-skills",
+            "--no-rules",
+            "--no-context-files",
+            "--auto-approve",
+        ]
+        if model:
+            cmd += ["--model", model]
+        if provider:
+            cmd += ["--provider", provider]
+        cmd.append(prompt)
+        return cmd
+
+    def parse_telemetry(self, stdout):
+        return _extract_usage(stdout)
+
+
 ADAPTERS = {
     "opencode": OpenCodeAdapter,
     "agy": AgyAdapter,
+    "omp": OmpAdapter,
     "pi": PiAdapter,
 }
 
@@ -195,22 +231,71 @@ def get_adapter(name):
 def _extract_usage(stdout):
     """Defensively pull token usage from a harness JSON/JSONL stdout.
 
-    Schemas vary by harness; this scans for common usage keys and sums them.
+    Handles the observed schemas:
+      - pi / omp : ``message_end`` assistant events -> ``message.usage``
+      - opencode : ``step_finish`` events -> ``part.tokens``
+      - generic   : any nested dict with known usage keys (e.g. agy)
+
     Returns {} when nothing is found. Raw stdout is retained by the caller.
     """
-    usage = {"input_tokens": 0, "output_tokens": 0, "cache_read": 0, "reasoning_tokens": 0}
-    found = False
+    events = []
     for line in stdout.splitlines():
         line = line.strip()
         if not line:
             continue
-        for candidate in _json_candidates(line):
-            u = _find_usage(candidate)
-            if u:
-                found = True
-                for k in usage:
-                    usage[k] += u.get(k, 0)
-    return usage if found else {}
+        events.extend(_json_candidates(line))
+
+    # 1. pi / omp: sum assistant message_end usage (avoids turn_end/agent_end
+    #    duplicates of the same messages).
+    msg_usages = []
+    for ev in events:
+        if isinstance(ev, dict) and ev.get("type") == "message_end":
+            msg = ev.get("message")
+            if isinstance(msg, dict) and msg.get("role") == "assistant" and isinstance(msg.get("usage"), dict):
+                msg_usages.append(_norm_usage(msg["usage"]))
+    if msg_usages:
+        return _sum_usage(msg_usages)
+
+    # 2. opencode: step_finish events carry per-step tokens.
+    step_usages = []
+    for ev in events:
+        if isinstance(ev, dict) and ev.get("type") == "step_finish":
+            part = ev.get("part")
+            if isinstance(part, dict) and isinstance(part.get("tokens"), dict):
+                step_usages.append(_norm_usage(part["tokens"]))
+    if step_usages:
+        return _sum_usage(step_usages)
+
+    # 3. generic fallback (agy and plain JSON usage dicts).
+    generic = []
+    for ev in events:
+        u = _find_usage(ev)
+        if u:
+            generic.append(u)
+    return _sum_usage(generic) if generic else {}
+
+
+def _norm_usage(u):
+    """Normalize a usage dict to the canonical token keys."""
+    cache_read = u.get("cache_read", u.get("cacheRead", u.get("cache_read_tokens")))
+    if cache_read is None and isinstance(u.get("cache"), dict):
+        cache_read = u["cache"].get("read", 0)
+    return {
+        "input_tokens": u.get("input_tokens", u.get("input", u.get("prompt_tokens", 0))) or 0,
+        "output_tokens": u.get("output_tokens", u.get("output", u.get("completion_tokens", 0))) or 0,
+        "cache_read": cache_read or 0,
+        "reasoning_tokens": (
+            u.get("reasoning_tokens", u.get("reasoningTokens", u.get("reasoning", u.get("thinking_tokens", 0)))) or 0
+        ),
+    }
+
+
+def _sum_usage(usages):
+    total = {"input_tokens": 0, "output_tokens": 0, "cache_read": 0, "reasoning_tokens": 0}
+    for u in usages:
+        for k in total:
+            total[k] += u.get(k, 0) or 0
+    return total
 
 
 def _json_candidates(line):
@@ -225,12 +310,7 @@ def _find_usage(obj):
     """Search a nested object for a usage dict with token counts."""
     if isinstance(obj, dict):
         if any(k in obj for k in ("input_tokens", "output_tokens", "prompt_tokens", "completion_tokens")):
-            return {
-                "input_tokens": obj.get("input_tokens", obj.get("prompt_tokens", 0)) or 0,
-                "output_tokens": obj.get("output_tokens", obj.get("completion_tokens", 0)) or 0,
-                "cache_read": obj.get("cache_read", obj.get("cacheRead", 0)) or 0,
-                "reasoning_tokens": obj.get("reasoning_tokens", obj.get("reasoning", 0)) or 0,
-            }
+            return _norm_usage(obj)
         for value in obj.values():
             hit = _find_usage(value)
             if hit:
