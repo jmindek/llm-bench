@@ -103,16 +103,12 @@ class OpenCodeAdapter(HarnessAdapter):
 
     def build_command(self, model, provider, prompt, timeout, workdir):
         # opencode run pins the model as provider/model; --auto approves tools.
-        return [
-            self.binary(),
-            "run",
-            "--model",
-            model,
-            "--format",
-            "json",
-            "--auto",
-            prompt,
-        ]
+        # Omit --model when empty so opencode uses its configured default.
+        cmd = [self.binary(), "run"]
+        if model:
+            cmd += ["--model", model]
+        cmd += ["--format", "json", "--auto", prompt]
+        return cmd
 
     def parse_telemetry(self, stdout):
         return _extract_usage(stdout)
@@ -125,18 +121,19 @@ class AgyAdapter(HarnessAdapter):
         return shutil.which("agy") or "/Users/jerrymindek/.local/bin/agy"
 
     def build_command(self, model, provider, prompt, timeout, workdir):
-        return [
-            self.binary(),
-            "--print",
-            "--model",
-            model,
+        # agy's --print takes the prompt as its value; attach it so --model is
+        # parsed as a separate flag rather than consumed as the prompt.
+        cmd = [self.binary(), f"--print={prompt}"]
+        if model:
+            cmd += ["--model", model]
+        cmd += [
             "--output-format",
             "json",
             "--print-timeout",
-            str(int(timeout)),
+            f"{int(timeout)}s",
             "--dangerously-skip-permissions",
-            prompt,
         ]
+        return cmd
 
     def parse_telemetry(self, stdout):
         return _extract_usage(stdout)
@@ -150,7 +147,20 @@ class PiAdapter(HarnessAdapter):
 
     def build_command(self, model, provider, prompt, timeout, workdir):
         # pi uses --provider/--model; --mode json for structured output.
-        cmd = [self.binary(), "--print", "--mode", "json", "--model", model]
+        # --no-session/--no-mcp/--no-extensions avoid background server/MCP
+        # overhead that otherwise keeps the print-mode process alive after the
+        # turn settles (observed hang until timeout).
+        cmd = [
+            self.binary(),
+            "--print",
+            "--mode",
+            "json",
+            "--no-session",
+            "--no-mcp",
+            "--no-extensions",
+        ]
+        if model:
+            cmd += ["--model", model]
         if provider:
             cmd += ["--provider", provider]
         cmd.append(prompt)

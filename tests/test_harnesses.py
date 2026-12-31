@@ -31,11 +31,11 @@ class TestCommandBuilding:
 
     def test_agy_command(self):
         cmd = h.AgyAdapter().build_command("claude-opus-5-5-high", "", "fix it", 60, ".")
-        assert "--print" in cmd
+        assert any(a.startswith("--print=") and "fix it" in a for a in cmd)
         assert "--model" in cmd and "claude-opus-5-5-high" in cmd
         assert "--output-format" in cmd and "json" in cmd
-        assert "--print-timeout" in cmd and "60" in cmd
-        assert cmd[-1] == "fix it"
+        assert "--print-timeout" in cmd and "60s" in cmd
+        assert "--dangerously-skip-permissions" in cmd
 
     def test_pi_command_with_provider(self):
         cmd = h.PiAdapter().build_command("qwen-35b", "litellm", "fix it", 60, ".")
@@ -47,6 +47,11 @@ class TestCommandBuilding:
     def test_pi_command_without_provider(self):
         cmd = h.PiAdapter().build_command("qwen-35b", "", "fix it", 60, ".")
         assert "--provider" not in cmd
+
+    def test_empty_model_omits_model_flag(self):
+        for cls in (h.OpenCodeAdapter, h.AgyAdapter, h.PiAdapter):
+            cmd = cls().build_command("", "", "fix it", 60, ".")
+            assert "--model" not in cmd
 
 
 class TestTelemetryParsing:
