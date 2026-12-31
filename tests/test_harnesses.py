@@ -1,6 +1,8 @@
 """Tests for harnesses.py."""
 
+import json
 import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, "scripts")
@@ -10,14 +12,14 @@ import harnesses as h
 
 class TestAdapterRegistry:
     def test_get_adapter_known(self):
-        for name in ("opencode", "agy", "aider", "omp", "pi"):
+        for name in ("opencode", "agy", "aider", "llx", "omp", "pi"):
             assert h.get_adapter(name) is not None
 
     def test_get_adapter_unknown(self):
         assert h.get_adapter("nope") is None
 
     def test_adapters_cover_registry(self):
-        assert set(h.ADAPTERS) == {"opencode", "agy", "aider", "omp", "pi"}
+        assert set(h.ADAPTERS) == {"opencode", "agy", "aider", "llx", "omp", "pi"}
 
 
 class TestCommandBuilding:
@@ -92,8 +94,37 @@ class TestCommandBuilding:
         (tmp_path / ".aider.chat.history.md").write_text("h\n")
         assert h._workdir_files(tmp_path) == ["a.py", "sub/b.py"]
 
+    def test_llx_command(self):
+        cmd = h.LlxAdapter().build_command("swift-qwen4-35b-a3b", "", "fix it", 60, ".")
+        assert cmd[1] == "exec"
+        assert "--json" in cmd
+        assert "-y" in cmd
+        assert "--timeout" in cmd and "60" in cmd
+        assert "--model" in cmd and "swift-qwen4-35b-a3b" in cmd
+        assert "--provider" in cmd and "litellm" in cmd
+        assert cmd[-1] == "fix it"
+
+    def test_llx_command_explicit_provider(self):
+        cmd = h.LlxAdapter().build_command("m", "myhost", "fix it", 60, ".")
+        assert "--provider" in cmd and "myhost" in cmd
+
+    def test_llx_extra_env_writes_host_config(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("LITELLM_MASTER_KEY", "sk-test")
+        monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+        adapter = h.LlxAdapter()
+        env = adapter.extra_env(tmp_path)
+        cfg = Path(env["XDG_CONFIG_HOME"])
+        settings = json.loads((cfg / "llx" / "settings.json").read_text())
+        host = settings["hosts"][0]
+        assert host["name"] == "litellm"
+        assert host["url"] == "http://127.0.0.1:4000/v1"
+        assert host["key"] == "sk-test"
+        import shutil as _sh
+
+        _sh.rmtree(cfg, ignore_errors=True)
+
     def test_empty_model_omits_model_flag(self):
-        for cls in (h.OpenCodeAdapter, h.AgyAdapter, h.AiderAdapter, h.OmpAdapter, h.PiAdapter):
+        for cls in (h.OpenCodeAdapter, h.AgyAdapter, h.AiderAdapter, h.LlxAdapter, h.OmpAdapter, h.PiAdapter):
             cmd = cls().build_command("", "", "fix it", 60, ".")
             assert "--model" not in cmd
 
@@ -116,6 +147,20 @@ class TestTelemetryParsing:
 
     def test_extract_usage_none(self):
         assert h._extract_usage("no json here") == {}
+
+    def test_extract_usage_llx_turns(self):
+        out = "\n".join(
+            [
+                '{"type":"run.started","model":"swift-qwen4-35b-a3b","goal":"g"}',
+                '{"type":"turn","input_tokens":100,"output_tokens":10,"cached_tokens":50,"cost_usd":0.0,"first_word_ms":100,"ms":200}',
+                '{"type":"turn","input_tokens":40,"output_tokens":5,"cached_tokens":30,"cost_usd":0.0,"first_word_ms":50,"ms":100}',
+                '{"type":"run.completed","usage":{"agent":{"input_tokens":140,"output_tokens":15,"cached_tokens":80}},"exit_code":0}',
+            ]
+        )
+        u = h._extract_usage(out)
+        assert u["input_tokens"] == 140
+        assert u["output_tokens"] == 15
+        assert u["cache_read"] == 80
 
     def test_extract_usage_agy_keys(self):
         out = '{"status":"SUCCESS","usage":{"input_tokens":17608,"output_tokens":4,"thinking_tokens":0,"cache_read_tokens":9672,"total_tokens":17612}}'
@@ -162,6 +207,15 @@ class TestModelExtraction:
     def test_extract_model_none_when_absent(self):
         assert h._extract_model('{"type":"step_finish","part":{"tokens":{"input":1}}}') is None
         assert h._extract_model('{"status":"SUCCESS","usage":{"input_tokens":1}}') is None
+
+    def test_extract_model_llx(self):
+        out = '{"type":"run.started","model":"swift-qwen4-35b-a3b","goal":"g"}'
+        assert h._extract_model(out) == "swift-qwen4-35b-a3b"
+        assert h.LlxAdapter().parse_model(out) == "swift-qwen4-35b-a3b"
+
+    def test_extract_model_llx_turn(self):
+        out = '{"type":"turn","input_tokens":1,"output_tokens":2,"model":"m9"}'
+        assert h._extract_model(out) == "m9"
 
     def test_pi_omp_parse_model(self):
         out = '{"type":"message_end","message":{"role":"assistant","model":"m1"}}'

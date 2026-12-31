@@ -8,6 +8,7 @@ captures telemetry. Invocations were verified against the installed CLIs:
   aider     aider --yes-always --no-git --no-auto-commits ... --openai-api-base
             <url> --openai-api-key <key> --message <prompt>
             --model openai/<m> --file <file> ...
+  llx       llx exec --json -y --timeout <t> --model <m> --provider <p> <prompt>
   opencode  opencode run --model provider/model --format json --auto <message>
   omp       omp --print --mode json --no-session --no-extensions --no-skills
             --no-rules --no-context-files --auto-approve --model <m>
@@ -25,6 +26,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -75,6 +77,10 @@ class HarnessAdapter:
         """Adapt a reference model id to this harness's CLI format. Default: unchanged."""
         return model
 
+    def extra_env(self, workdir):
+        """Extra environment variables for this harness. Override per harness."""
+        return {}
+
     def run(self, model, provider, prompt, workdir, timeout):
         cmd = self.build_command(model, provider, prompt, timeout, workdir)
         # subprocess cwd= does not update the inherited PWD env var, and
@@ -83,12 +89,14 @@ class HarnessAdapter:
         env = dict(os.environ)
         env["PWD"] = str(workdir)
         env["OLDPWD"] = str(workdir)
+        env.update(self.extra_env(workdir))
         start = time.perf_counter()
         try:
             proc = subprocess.run(
                 cmd,
                 cwd=workdir,
                 env=env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -355,9 +363,57 @@ def _workdir_files(workdir):
     return out
 
 
+class LlxAdapter(HarnessAdapter):
+    name = "llx"
+    DEFAULT_API_BASE = "http://127.0.0.1:4000/v1"
+    LOCAL_PROVIDER = "litellm"
+
+    def binary(self):
+        return shutil.which("llx") or "/Users/jerrymindek/.nvm/versions/node/v24.18.0/bin/llx"
+
+    def _write_config(self):
+        """Temporary XDG config with a litellm host entry (llx has no --base-url)."""
+        api_base = os.environ.get("OPENAI_API_BASE") or self.DEFAULT_API_BASE
+        api_key = os.environ.get("LITELLM_MASTER_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+        cfg = Path(tempfile.mkdtemp(prefix="llxcfg-"))
+        (cfg / "llx").mkdir()
+        (cfg / "llx" / "settings.json").write_text(
+            json.dumps({"hosts": [{"name": self.LOCAL_PROVIDER, "url": api_base, "key": api_key}]})
+        )
+        return cfg
+
+    def extra_env(self, workdir):
+        self._config_dir = self._write_config()
+        return {"XDG_CONFIG_HOME": str(self._config_dir)}
+
+    def run(self, model, provider, prompt, workdir, timeout):
+        self._config_dir = None
+        try:
+            return super().run(model, provider, prompt, workdir, timeout)
+        finally:
+            if self._config_dir:
+                shutil.rmtree(self._config_dir, ignore_errors=True)
+                self._config_dir = None
+
+    def build_command(self, model, provider, prompt, timeout, workdir):
+        cmd = [self.binary(), "exec", "--json", "-y", "--timeout", str(int(timeout))]
+        if model:
+            cmd += ["--model", model]
+        cmd += ["--provider", provider or self.LOCAL_PROVIDER]
+        cmd.append(prompt)
+        return cmd
+
+    def parse_telemetry(self, stdout):
+        return _extract_usage(stdout)
+
+    def parse_model(self, stdout):
+        return _extract_model(stdout)
+
+
 ADAPTERS = {
     "aider": AiderAdapter,
     "agy": AgyAdapter,
+    "llx": LlxAdapter,
     "omp": OmpAdapter,
     "opencode": OpenCodeAdapter,
     "pi": PiAdapter,
@@ -450,7 +506,15 @@ def _extract_usage(stdout):
     if step_usages:
         return _sum_usage(step_usages)
 
-    # 3. generic fallback (agy and plain JSON usage dicts).
+    # 3. llx: 'turn' events carry per-turn token counts.
+    turn_usages = []
+    for ev in events:
+        if isinstance(ev, dict) and ev.get("type") == "turn" and "input_tokens" in ev:
+            turn_usages.append(_norm_usage(ev))
+    if turn_usages:
+        return _sum_usage(turn_usages)
+
+    # 4. generic fallback (agy and plain JSON usage dicts).
     generic = []
     for ev in events:
         u = _find_usage(ev)
@@ -460,26 +524,31 @@ def _extract_usage(stdout):
 
 
 def _extract_model(stdout):
-    """Return the model id reported by pi/omp assistant ``message_end`` events.
+    """Return the model id reported by harness output.
 
-    opencode and agy do not include a model id in their output, so this returns
-    None for them.
+    Handles pi/omp ``message_end`` (message.model) and llx ``run.started`` /
+    ``turn`` (model). opencode and agy do not include a model id, so this
+    returns None for them.
     """
     for line in stdout.splitlines():
         line = line.strip()
         if not line:
             continue
         for ev in _json_candidates(line):
-            if isinstance(ev, dict) and ev.get("type") == "message_end":
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("type") == "message_end":
                 msg = ev.get("message")
                 if isinstance(msg, dict) and msg.get("role") == "assistant" and msg.get("model"):
                     return str(msg["model"])
+            elif ev.get("type") in ("run.started", "turn") and ev.get("model"):
+                return str(ev["model"])
     return None
 
 
 def _norm_usage(u):
     """Normalize a usage dict to the canonical token keys."""
-    cache_read = u.get("cache_read", u.get("cacheRead", u.get("cache_read_tokens")))
+    cache_read = u.get("cache_read", u.get("cacheRead", u.get("cache_read_tokens", u.get("cached_tokens"))))
     if cache_read is None and isinstance(u.get("cache"), dict):
         cache_read = u["cache"].get("read", 0)
     return {
