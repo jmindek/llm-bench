@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""Coding-agent benchmark runner.
+
+Drives one or more coding-agent harnesses (opencode, agy, pi) headlessly against
+coding tasks, grades them with hidden tests, and writes one CSV row per
+(harness, task, provider, model) run.
+
+Task layout:
+    tasks/<suite>/<task-id>/
+        task.json    prompt, test_command, timeout, allowed_files
+        repo/        working snapshot the agent sees (no grading tests)
+        tests/       hidden grading tests, copied in only for grading
+
+Usage:
+    python3 scripts/bench_agent.py --harnesses opencode,agy --suite short
+    python3 scripts/bench_agent.py --suite short --task fix-failing-test --model mlx/devstral
+"""
+
+import argparse
+import csv
+import datetime as dt
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import harnesses
+
+TASKS_DIR = Path(__file__).resolve().parent.parent / "tasks"
+SCHEMA_VERSION = "1"
+DEFAULT_TIMEOUT = 300
+DEFAULT_OUT = str(TASKS_DIR.parent / "agent-benchmarks.csv")
+
+CSV_COLUMNS = [
+    "run_id",
+    "bench_id",
+    "harness",
+    "suite",
+    "task_id",
+    "provider",
+    "model",
+    "device",
+    "pass",
+    "exit_code",
+    "timed_out",
+    "wall_time_s",
+    "input_tokens",
+    "output_tokens",
+    "cache_read",
+    "reasoning_tokens",
+    "diff_files",
+    "no_cheat",
+    "start_time",
+    "end_time",
+    "schema_version",
+]
+
+
+def load_tasks(suite=None):
+    """Return list of task dirs, optionally filtered by suite."""
+    if not TASKS_DIR.is_dir():
+        return []
+    tasks = []
+    for suite_dir in sorted(TASKS_DIR.iterdir()):
+        if not suite_dir.is_dir():
+            continue
+        if suite and suite_dir.name != suite:
+            continue
+        for task_dir in sorted(suite_dir.iterdir()):
+            if (task_dir / "task.json").is_file():
+                tasks.append(task_dir)
+    return tasks
+
+
+def load_task(task_dir):
+    with open(task_dir / "task.json") as f:
+        meta = json.load(f)
+    meta["dir"] = task_dir
+    meta.setdefault("timeout", DEFAULT_TIMEOUT)
+    meta.setdefault("test_command", "python3 -m pytest tests/ -q")
+    meta.setdefault("allowed_files", [])
+    return meta
+
+
+def _detect_device():
+    try:
+        brand = platform.processor() or platform.machine()
+        return f"{platform.system()} {brand}".strip()
+    except OSError:
+        return "unknown"
+
+
+def _git_diff_files(workdir):
+    """Return list of changed/added files (relative) in workdir, or [] if no git."""
+    try:
+        r = subprocess.run(["git", "status", "--porcelain"], cwd=workdir, capture_output=True, text=True, timeout=10)
+        if r.returncode != 0:
+            return []
+        return [line[3:].strip() for line in r.stdout.splitlines() if line.strip()]
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def grade(workdir, task):
+    """Copy hidden tests into workdir, run test_command, return (passed, detail).
+
+    Also checks no-cheating: the agent must not have touched grading tests.
+    """
+    tests_src = task["dir"] / "tests"
+    if tests_src.is_dir():
+        shutil.copytree(tests_src, workdir / "tests", dirs_exist_ok=True)
+
+    cmd = task["test_command"]
+    try:
+        r = subprocess.run(cmd, shell=True, cwd=workdir, capture_output=True, text=True, timeout=task["timeout"])
+        passed = r.returncode == 0
+        detail = (r.stdout + r.stderr).strip()[-500:]
+    except subprocess.TimeoutExpired:
+        return False, "grading timed out"
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, f"grading error: {type(e).__name__}"
+
+    return passed, detail
+
+
+def _no_cheat(workdir, task, diff_files):
+    """True if the agent's diff did not touch the hidden grading tests."""
+    tests_dir = task["dir"] / "tests"
+    if not tests_dir.is_dir():
+        return True
+    test_names = {str(p.relative_to(tests_dir)) for p in tests_dir.rglob("*") if p.is_file()}
+    for f in diff_files:
+        base = os.path.basename(f)
+        if f.startswith("tests/") or base in test_names:
+            return False
+    return True
+
+
+def run_once(adapter, task, provider, model, timeout):
+    """Run one (harness, task) in an isolated temp dir; return a result dict."""
+    workdir = Path(tempfile.mkdtemp(prefix=f"agentbench-{adapter.name}-"))
+    repo_src = task["dir"] / "repo"
+    if repo_src.is_dir():
+        shutil.copytree(repo_src, workdir, dirs_exist_ok=True)
+
+    started = dt.datetime.now(dt.UTC)
+    result = adapter.run_with_telemetry(model, provider, task["prompt"], workdir, timeout)
+    ended = dt.datetime.now(dt.UTC)
+
+    # No-cheat: the agent must not have created/modified grading tests. tests/
+    # is not present during the run, so its existence here means the agent made it.
+    tests_touched = (workdir / "tests").exists()
+    diff_files = _git_diff_files(workdir)
+    passed, detail = grade(workdir, task)
+    no_cheat = _no_cheat(workdir, task, diff_files) and not tests_touched
+    telemetry = result.telemetry
+
+    shutil.rmtree(workdir, ignore_errors=True)
+
+    return {
+        "harness": adapter.name,
+        "suite": task.get("suite", ""),
+        "task_id": task.get("id", ""),
+        "provider": provider,
+        "model": model,
+        "device": _detect_device(),
+        "pass": passed,
+        "exit_code": result.exit_code,
+        "timed_out": result.timed_out,
+        "wall_time_s": result.wall_time_s,
+        "input_tokens": telemetry.get("input_tokens", ""),
+        "output_tokens": telemetry.get("output_tokens", ""),
+        "cache_read": telemetry.get("cache_read", ""),
+        "reasoning_tokens": telemetry.get("reasoning_tokens", ""),
+        "diff_files": len(diff_files),
+        "no_cheat": no_cheat,
+        "start_time": started.strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "end_time": ended.strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "schema_version": SCHEMA_VERSION,
+        "_detail": detail,
+    }
+
+
+def _max_run_id(rows):
+    max_id = 0
+    for r in rows:
+        value = str(r.get("run_id", "") or "").strip()
+        if value.isdigit():
+            max_id = max(max_id, int(value))
+    return max_id
+
+
+def _max_bench_number(rows):
+    import re
+
+    max_num = 0
+    for r in rows:
+        for key in ("bench_id", "run_id"):
+            m = re.match(r"bench-(\d+)", str(r.get(key, "") or ""))
+            if m:
+                max_num = max(max_num, int(m.group(1)))
+    return max_num
+
+
+def write_csv_rows(rows, csv_path=DEFAULT_OUT):
+    """Append agent-bench rows; one call = one run (shared run_id, unique bench_id)."""
+    path = os.path.expanduser(csv_path)
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+
+    existing_rows = []
+    if os.path.exists(path):
+        with open(path, newline="") as f:
+            existing_rows = list(csv.DictReader(f))
+
+    run_id = _max_run_id(existing_rows) + 1
+    max_bench = _max_bench_number(existing_rows)
+    now = dt.datetime.now(dt.UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    with open(path, "a", newline="") as f:
+        fieldnames = list(dict.fromkeys(list(CSV_COLUMNS) + (list(existing_rows[0].keys()) if existing_rows else [])))
+        w = csv.DictWriter(f, fieldnames=fieldnames)
+        if not existing_rows:
+            w.writeheader()
+        for i, row in enumerate(rows):
+            out = {k: row.get(k, "") for k in fieldnames}
+            out["run_id"] = run_id
+            out["bench_id"] = f"bench-{max_bench + i + 1:03d}"
+            out.setdefault("end_time", now)
+            w.writerow(out)
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description="Coding-agent benchmark runner")
+    p.add_argument("--harnesses", help="Comma-separated harnesses (opencode,agy,pi); prompts if unset")
+    p.add_argument("--suite", help="Only this suite (short/long); default all")
+    p.add_argument("--task", help="Only this task id")
+    p.add_argument("--provider", default="", help="Provider pin passed to the harness")
+    p.add_argument("--model", default="", help="Model pin passed to the harness")
+    p.add_argument(
+        "--timeout", type=float, default=DEFAULT_TIMEOUT, help=f"Per-run timeout (default {DEFAULT_TIMEOUT})"
+    )
+    p.add_argument("--out", default=DEFAULT_OUT, help="Agent-bench CSV path")
+    return p.parse_args(argv)
+
+
+def _select_harnesses(arg):
+    available = [n for n in harnesses.ADAPTERS if harnesses.get_adapter(n).binary()]
+    if arg:
+        return [h.strip() for h in arg.split(",") if h.strip() in harnesses.ADAPTERS]
+    if not available:
+        return []
+    print("Available harnesses: " + ", ".join(available))
+    choice = input(f"Run all {len(available)} or a subset (comma list) [all]: ").strip()
+    if not choice:
+        return available
+    return [h.strip() for h in choice.split(",") if h.strip() in harnesses.ADAPTERS]
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    harness_names = _select_harnesses(args.harnesses)
+    if not harness_names:
+        print("No harnesses available.", file=sys.stderr)
+        sys.exit(1)
+
+    tasks = load_tasks(args.suite)
+    if args.task:
+        tasks = [t for t in tasks if load_task(t).get("id") == args.task]
+    if not tasks:
+        print(f"No tasks found under {TASKS_DIR}.", file=sys.stderr)
+        sys.exit(1)
+
+    results = []
+    for hname in harness_names:
+        adapter = harnesses.get_adapter(hname)
+        for task_dir in tasks:
+            task = load_task(task_dir)
+            task["suite"] = task_dir.parent.name
+            task["id"] = task_dir.name
+            print(f"Running {hname} / {task['id']} ...", flush=True)
+            results.append(run_once(adapter, task, args.provider, args.model, args.timeout))
+
+    if not results:
+        print("No runs completed.", file=sys.stderr)
+        sys.exit(1)
+
+    write_csv_rows(results, args.out)
+    passed = sum(1 for r in results if r["pass"])
+    print(f"\n{passed}/{len(results)} passed. Results written to {os.path.expanduser(args.out)}")
+
+
+if __name__ == "__main__":
+    main()
