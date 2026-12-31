@@ -215,6 +215,36 @@ class TestExplanation:
         s = sb.summarize_rows(rows, speeds={})[0]
         assert "a cached 90% of prompt." in s["explanation"]
 
+    def test_cache_clause_when_runner_up_cached_more_but_slower(self):
+        rows = [_row("a", wall="1.0", inp="100", out="10"), _row("b", wall="2.0", inp="100", out="10")]
+        rows[1]["cache_read"] = "900"  # runner-up b cached 90% but slower
+        s = sb.summarize_rows(rows, speeds={})[0]
+        assert s["top_harness"] == "a"
+        assert "b cached 90% of prompt but ran slower." in s["explanation"]
+
+    def test_explanation_leads_with_winner_and_task_wins(self):
+        rows = [
+            _row("a", task="t1", wall="1.0"),
+            _row("b", task="t1", wall="4.0"),
+            _row("a", task="t2", wall="2.0"),
+            _row("b", task="t2", wall="1.0"),
+        ]
+        s = sb.summarize_rows(rows, speeds={})[0]
+        assert s["top_harness"] == "a"
+        assert s["explanation"].startswith("a beat b on 1/2 tasks")
+
+    def test_task_scores_returns_per_task(self):
+        rows = [
+            _row("a", task="t1", wall="1.0"),
+            _row("b", task="t1", wall="2.0"),
+            _row("a", task="t2", wall="2.0"),
+            _row("b", task="t2", wall="1.0"),
+        ]
+        per = sb.task_scores(rows)
+        assert [t for t, _ in per["a"]] == ["t1", "t2"]
+        assert per["a"][0][1] > per["a"][1][1]
+        assert per["b"][1][1] > per["b"][0][1]
+
     def test_winner_fewer_output_clause(self):
         rows = [
             _row("a", wall="1.0", out="10"),

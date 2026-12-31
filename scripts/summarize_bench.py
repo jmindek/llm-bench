@@ -222,37 +222,48 @@ def _model_speed(speed):
     return " ".join(parts)
 
 
-def _explain(run_rows, summary_row, speed):
+def _explain(run_rows, summary_row, speed, per_task=None):
     """Build a <=50-word, harness-level explanation for one run."""
     top = summary_row["top_harness"]
     runner = summary_row["runner_up"]
     aggs = _harness_aggregates(run_rows)
     top_a = aggs.get(top, {})
     run_a = aggs.get(runner, {}) if runner else {}
+    pp = _to_float((speed or {}).get("pp16k"))
+    cache_name, cache_pct = max(((h, a["cache_pct"]) for h, a in aggs.items()), key=lambda kv: kv[1], default=("", 0.0))
 
     clauses = []
-    pp = _to_float((speed or {}).get("pp16k"))
-    best_cache = max(aggs.items(), key=lambda kv: kv[1]["cache_pct"], default=("", {"cache_pct": 0.0}))
-    if best_cache[1]["cache_pct"] > 0:
-        clauses.append(f"{best_cache[0]} cached {best_cache[1]['cache_pct']:.0f}% of prompt.")
-
     if runner:
+        wins = total = None
+        if per_task and top in per_task and runner in per_task:
+            runner_scores = dict(per_task[runner])
+            total = len(per_task[top])
+            wins = sum(1 for t, s in per_task[top] if s > runner_scores.get(t, 0.0))
+        lead = f"{top} beat {runner}" + (f" on {wins}/{total} tasks" if wins is not None else "")
         clauses.append(
-            f"{top} beat {runner}: wall {top_a.get('wall_mean', 0.0):.1f}s vs "
-            f"{run_a.get('wall_mean', 0.0):.1f}s mean, output "
+            f"{lead}: mean wall {top_a.get('wall_mean', 0.0):.1f}s vs "
+            f"{run_a.get('wall_mean', 0.0):.1f}s, output "
             f"{top_a.get('out_sum', 0)} vs {run_a.get('out_sum', 0)} tokens."
         )
         if top_a.get("out_sum", 0) <= run_a.get("out_sum", 0):
             clauses.append(f"{top} needed fewer output tokens (fewer turns).")
         elif top_a.get("in_sum", 0) <= run_a.get("in_sum", 0):
             clauses.append(f"{top} sent less fresh input ({top_a.get('in_sum', 0)} vs {run_a.get('in_sum', 0)}).")
+        elif top_a.get("wall_mean", 0.0) <= run_a.get("wall_mean", 0.0):
+            clauses.append(f"{top} was faster on mean wall time.")
     else:
         clauses.append(
-            f"{top} only harness: wall {top_a.get('wall_mean', 0.0):.1f}s mean, output {top_a.get('out_sum', 0)} tokens."
+            f"{top} only harness: mean wall {top_a.get('wall_mean', 0.0):.1f}s, output {top_a.get('out_sum', 0)} tokens."
         )
 
+    if cache_pct > 0:
+        if cache_name == runner and top_a.get("wall_mean", 0.0) <= run_a.get("wall_mean", 0.0):
+            clauses.append(f"{cache_name} cached {cache_pct:.0f}% of prompt but ran slower.")
+        else:
+            clauses.append(f"{cache_name} cached {cache_pct:.0f}% of prompt.")
+
     if speed:
-        if pp >= FAST_PREFILL_TOKPS and best_cache[1]["cache_pct"] >= HIGH_CACHE_PCT:
+        if pp >= FAST_PREFILL_TOKPS and cache_pct >= HIGH_CACHE_PCT:
             clauses.append("Prefer fast-prefill, high-cache models for large-prompt harnesses.")
         elif 0 < pp < FAST_PREFILL_TOKPS:
             clauses.append("Slow prefill: keep prompts small or heavily cached.")
@@ -260,8 +271,8 @@ def _explain(run_rows, summary_row, speed):
     return _fit_clauses(clauses)
 
 
-def score_run(rows, wall_weight=0.6, input_weight=0.2, output_weight=0.2, penalty_factor=0.5):
-    """Return {harness: mh_value} for one run's rows."""
+def task_scores(rows, wall_weight=0.6, input_weight=0.2, output_weight=0.2, penalty_factor=0.5):
+    """Return {harness: [(task_id, task_score), ...]} for one run's rows."""
     harnesses = sorted({r["harness"] for r in rows})
     tasks = sorted({r["task_id"] for r in rows})
 
@@ -282,14 +293,20 @@ def score_run(rows, wall_weight=0.6, input_weight=0.2, output_weight=0.2, penalt
         for h, m in present.items():
             cost_index = (wall_r[h] ** wall_weight) * (in_r[h] ** input_weight) * (out_r[h] ** output_weight)
             penalty = penalty_factor ** m["bad"]
-            scores[h].append((m["pass_rate"] * penalty / cost_index) if cost_index > 0 else 0.0)
+            scores[h].append((task, (m["pass_rate"] * penalty / cost_index) if cost_index > 0 else 0.0))
 
         # harnesses missing this task score 0 for it
         for h in harnesses:
             if h not in present:
-                scores[h].append(0.0)
+                scores[h].append((task, 0.0))
 
-    return {h: (sum(v) / len(v) if v else 0.0) for h, v in scores.items()}
+    return scores
+
+
+def score_run(rows, wall_weight=0.6, input_weight=0.2, output_weight=0.2, penalty_factor=0.5):
+    """Return {harness: mh_value} for one run's rows."""
+    per_task = task_scores(rows, wall_weight, input_weight, output_weight, penalty_factor)
+    return {h: (sum(s for _, s in v) / len(v) if v else 0.0) for h, v in per_task.items()}
 
 
 def summarize_rows(rows, wall_weight=0.6, input_weight=0.2, output_weight=0.2, penalty_factor=0.5, speeds=None):
@@ -308,13 +325,14 @@ def summarize_rows(rows, wall_weight=0.6, input_weight=0.2, output_weight=0.2, p
     summary = []
     for run_id in sorted(by_run, key=run_sort_key):
         run_rows = by_run[run_id]
-        mh = score_run(
+        per_task = task_scores(
             run_rows,
             wall_weight=wall_weight,
             input_weight=input_weight,
             output_weight=output_weight,
             penalty_factor=penalty_factor,
         )
+        mh = {h: (sum(s for _, s in v) / len(v) if v else 0.0) for h, v in per_task.items()}
         # rank by score desc, then mean wall asc, then name
         wall_by_h = {}
         for h in mh:
@@ -339,7 +357,7 @@ def summarize_rows(rows, wall_weight=0.6, input_weight=0.2, output_weight=0.2, p
             "losers": ";".join(losers),
             "_scores": {h: round(v, 4) for h, v in mh.items()},
         }
-        summary_row["explanation"] = _explain(run_rows, summary_row, speed)
+        summary_row["explanation"] = _explain(run_rows, summary_row, speed, per_task=per_task)
         summary.append(summary_row)
     return summary
 
