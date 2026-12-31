@@ -569,6 +569,54 @@ class TestModelMap:
         p = ba.parse_model_map("pi=litellm (local),llx=litellm")
         assert p == {"pi": "litellm (local)", "llx": "litellm"}
 
+    def test_bare_model_value_raises(self):
+        with pytest.raises(ValueError, match=r"invalid --models entry 'qwen-35b-hifi'"):
+            ba.parse_model_map("qwen-35b-hifi")
+
+    def test_bare_provider_value_raises(self):
+        with pytest.raises(ValueError, match=r"invalid --providers entry 'litellm \(local\)'"):
+            ba.parse_model_map("litellm (local)", "--providers", "provider")
+
+    def test_missing_harness_or_value_raises(self):
+        with pytest.raises(ValueError, match="must both be non-empty"):
+            ba.parse_model_map("omp=")
+        with pytest.raises(ValueError, match="must both be non-empty"):
+            ba.parse_model_map("=qwen-35b-hifi")
+
+    def test_blank_entries_ignored(self):
+        assert ba.parse_model_map("omp=qwen-35b-hifi,") == {"omp": "qwen-35b-hifi"}
+
+    def test_validate_harness_names_accepts_known(self):
+        ba.validate_harness_names({"omp": "x", "opencode": "y"}, "--models")
+
+    def test_validate_harness_names_rejects_unknown(self):
+        with pytest.raises(ValueError, match="unknown harness name"):
+            ba.validate_harness_names({"omp2": "x"}, "--models")
+
+
+class TestFailFastModelArgs:
+    def test_main_rejects_bare_models_before_selection(self, monkeypatch, capsys):
+        def fail(_arg):
+            raise AssertionError("harness selection should not run")
+
+        monkeypatch.setattr(ba, "_select_harnesses", fail)
+        with pytest.raises(SystemExit) as exc:
+            ba.main(["--models", "qwen-35b-hifi", "--harnesses", "omp"])
+        assert exc.value.code == 2
+        assert "error: invalid --models entry 'qwen-35b-hifi'" in capsys.readouterr().err
+
+    def test_main_rejects_bare_providers(self, capsys):
+        with pytest.raises(SystemExit) as exc:
+            ba.main(["--providers", "litellm (local)", "--harnesses", "omp"])
+        assert exc.value.code == 2
+        assert "error: invalid --providers entry 'litellm (local)'" in capsys.readouterr().err
+
+    def test_main_rejects_unknown_harness_in_models(self, capsys):
+        with pytest.raises(SystemExit) as exc:
+            ba.main(["--models", "ompp=qwen-35b-hifi", "--harnesses", "omp"])
+        assert exc.value.code == 2
+        assert "unknown harness name(s) ompp" in capsys.readouterr().err
+
 
 class TestModelCheck:
     def test_normalize_model(self):

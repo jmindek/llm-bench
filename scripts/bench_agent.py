@@ -617,14 +617,38 @@ def suggest_provider_model(path=PROVIDER_BENCH_CSV):
     return best
 
 
-def parse_model_map(spec):
-    """Parse 'harness=model,harness2=model2' into a per-harness model dict."""
+def parse_model_map(spec, option="--models", value_name="model"):
+    """Parse 'harness=model,harness2=model2' into a per-harness model dict.
+
+    Raises ValueError on malformed entries so a mistyped --models/--providers
+    value fails fast instead of being silently ignored.
+    """
     out = {}
     for part in (spec or "").split(","):
-        if "=" in part:
-            harness, model = part.split("=", 1)
-            out[harness.strip()] = model.strip()
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError(
+                f"invalid {option} entry {part!r}: expected 'harness={value_name}' "
+                f"(e.g. 'opencode=litellm/qwen-35b-hifi' or 'pi=litellm (local)')"
+            )
+        harness, value = part.split("=", 1)
+        harness, value = harness.strip(), value.strip()
+        if not harness or not value:
+            raise ValueError(f"invalid {option} entry {part!r}: harness and {value_name} must both be non-empty")
+        out[harness] = value
     return out
+
+
+def validate_harness_names(mapping, option):
+    """Raise ValueError if a --models/--providers map names an unknown harness."""
+    unknown = sorted(name for name in mapping if name not in harnesses.ADAPTERS)
+    if unknown:
+        valid = ", ".join(sorted(harnesses.ADAPTERS))
+        raise ValueError(
+            f"invalid {option} entry: unknown harness name(s) {', '.join(unknown)}; expected one of: {valid}"
+        )
 
 
 def parse_args(argv=None):
@@ -689,13 +713,20 @@ def main(argv=None):
         else:
             print(f"No provider-bench CSV at {PROVIDER_BENCH_CSV}. Run bench_compare.py first.", file=sys.stderr)
         return
+    try:
+        models_map = parse_model_map(args.models, "--models", "model")
+        providers_map = parse_model_map(args.providers, "--providers", "provider")
+        validate_harness_names(models_map, "--models")
+        validate_harness_names(providers_map, "--providers")
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(2)
+
     harness_names = _select_harnesses(args.harnesses)
     if not harness_names:
         print("No harnesses available.", file=sys.stderr)
         sys.exit(1)
 
-    models_map = parse_model_map(args.models)
-    providers_map = parse_model_map(args.providers)
     runnable, skipped = filter_cloud_only_harnesses(harness_names)
     for name, reason in skipped:
         msg = f"[warn] skipping {name}: cloud-only harness"
