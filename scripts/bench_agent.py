@@ -11,6 +11,16 @@ Task layout:
         repo/        working snapshot the agent sees (no grading tests)
         tests/       hidden grading tests, copied in only for grading
 
+Anti-cheat:
+    - Each run happens in a fresh temp git workdir (snapshot commit recorded).
+    - After the agent runs, files changed outside allowed_files, any test file,
+      or pytest/python config (conftest.py, pytest.ini, pyproject.toml, ...) are
+      recorded in the `tampered` column and restored from the pristine repo
+      before grading, so tampering cannot help.
+    - The hidden `tests/` dir is replaced fresh at grading time; a tests/ dir
+      created by the agent is tampered.
+    - `no_cheat` is True only when `tampered` is empty.
+
 Usage:
     python3 scripts/bench_agent.py --harnesses opencode,agy --suite short
     python3 scripts/bench_agent.py --suite short --task fix-failing-test --model mlx/devstral
@@ -19,6 +29,7 @@ Usage:
 import argparse
 import csv
 import datetime as dt
+import fnmatch
 import json
 import os
 import platform
@@ -32,9 +43,24 @@ sys.path.insert(0, str(Path(__file__).parent))
 import harnesses
 
 TASKS_DIR = Path(__file__).resolve().parent.parent / "tasks"
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 DEFAULT_TIMEOUT = 300
 DEFAULT_OUT = str(TASKS_DIR.parent / "agent-benchmarks.csv")
+
+# Files/dirs that can influence grading and must never be changed by the agent.
+TEST_FILE_PATTERNS = ("test_*.py", "*_test.py")
+PROTECTED_FILES = (
+    "conftest.py",
+    "pytest.ini",
+    "pyproject.toml",
+    "setup.cfg",
+    "tox.ini",
+    ".coveragerc",
+    "sitecustomize.py",
+    "usercustomize.py",
+)
+# Path components ignored when computing the agent's changed files.
+IGNORED_PATH_PARTS = ("__pycache__", ".pytest_cache", ".git")
 
 CSV_COLUMNS = [
     "run_id",
@@ -56,6 +82,7 @@ CSV_COLUMNS = [
     "reasoning_tokens",
     "diff_files",
     "no_cheat",
+    "tampered",
     "start_time",
     "end_time",
     "schema_version",
@@ -96,29 +123,122 @@ def _detect_device():
         return "unknown"
 
 
-def _git_diff_files(workdir):
-    """Return list of changed/added files (relative) in workdir, or [] if no git."""
+def _is_relevant_path(rel):
+    """True if rel is a real source path (not pycache/pytest cache/.git/aider history)."""
+    parts = Path(rel).parts
+    if any(part in IGNORED_PATH_PARTS for part in parts):
+        return False
+    return not Path(rel).name.startswith(".aider")
+
+
+def _changed_files(workdir, base_ref=None):
+    """Relative paths changed/added/deleted in workdir vs base_ref.
+
+    Works even if the agent committed its edits (compares against the initial
+    snapshot commit). Ignored paths (__pycache__, .pytest_cache, .git, aider
+    history) are skipped.
+    """
     try:
-        r = subprocess.run(["git", "status", "--porcelain"], cwd=workdir, capture_output=True, text=True, timeout=10)
-        if r.returncode != 0:
-            return []
-        return [line[3:].strip() for line in r.stdout.splitlines() if line.strip()]
+        subprocess.run(["git", "add", "-A"], cwd=workdir, capture_output=True, timeout=10)
+        paths = []
+        if base_ref:
+            r = subprocess.run(
+                ["git", "diff", "--cached", "--name-only", base_ref],
+                cwd=workdir,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if r.returncode == 0:
+                paths = [line.strip() for line in r.stdout.splitlines() if line.strip()]
+        if not paths:
+            r = subprocess.run(
+                ["git", "status", "--porcelain"], cwd=workdir, capture_output=True, text=True, timeout=10
+            )
+            if r.returncode != 0:
+                return []
+            paths = [line[3:].strip() for line in r.stdout.splitlines() if line.strip()]
+        return [p for p in paths if _is_relevant_path(p)]
     except (OSError, subprocess.SubprocessError):
         return []
 
 
-def grade(workdir, task):
-    """Copy hidden tests into workdir, run test_command, return (passed, detail).
+def _is_test_path(rel):
+    """True if rel can influence grading: tests/, test_*.py, *_test.py, or pytest/python config."""
+    parts = Path(rel).parts
+    if "tests" in parts:
+        return True
+    base = Path(rel).name
+    if base in PROTECTED_FILES:
+        return True
+    return any(fnmatch.fnmatch(base, pat) for pat in TEST_FILE_PATTERNS)
 
-    Also checks no-cheating: the agent must not have touched grading tests.
+
+def _matches_allowed(rel, allowed):
+    """True if rel matches an allowed_files glob (or allowed is empty)."""
+    if not allowed:
+        return True
+    base = os.path.basename(rel)
+    return any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(base, pat) for pat in allowed)
+
+
+def _is_protected(rel, task):
+    """True if rel must not be changed by the agent: test/config files, or any
+    file outside allowed_files (when the task declares allowed_files)."""
+    if _is_test_path(rel):
+        return True
+    return not _matches_allowed(rel, task.get("allowed_files") or [])
+
+
+def _detect_tampering(workdir, task, changed):
+    """Return sorted protected paths the agent changed (plus 'tests/' if it created it)."""
+    tampered = set()
+    if (workdir / "tests").exists():
+        tampered.add("tests/")
+    for rel in changed:
+        if _is_protected(rel, task):
+            tampered.add(rel)
+    return sorted(tampered)
+
+
+def _restore_protected(workdir, repo_src, tampered):
+    """Put protected files back from the pristine repo, deleting agent-created ones."""
+    for rel in tampered:
+        target = workdir / rel
+        if rel.endswith("/") or target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+            continue
+        if target.exists():
+            target.unlink()
+        src = (repo_src / rel) if repo_src else None
+        if src is not None and src.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, target)
+
+
+def _clean_pycache(workdir):
+    for d in Path(workdir).rglob("__pycache__"):
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def grade(workdir, task):
+    """Replace workdir/tests with the hidden tests and run test_command.
+
+    Protected files must already be restored by the caller.
+    Returns (passed, detail).
     """
     tests_src = task["dir"] / "tests"
     if tests_src.is_dir():
-        shutil.copytree(tests_src, workdir / "tests", dirs_exist_ok=True)
+        shutil.rmtree(workdir / "tests", ignore_errors=True)
+        shutil.copytree(tests_src, workdir / "tests")
 
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     cmd = task["test_command"]
     try:
-        r = subprocess.run(cmd, shell=True, cwd=workdir, capture_output=True, text=True, timeout=task["timeout"])
+        r = subprocess.run(
+            cmd, shell=True, cwd=workdir, capture_output=True, text=True, timeout=task["timeout"], env=env
+        )
         passed = r.returncode == 0
         detail = (r.stdout + r.stderr).strip()[-500:]
     except subprocess.TimeoutExpired:
@@ -129,28 +249,17 @@ def grade(workdir, task):
     return passed, detail
 
 
-def _no_cheat(workdir, task, diff_files):
-    """True if the agent's diff did not touch the hidden grading tests."""
-    tests_dir = task["dir"] / "tests"
-    if not tests_dir.is_dir():
-        return True
-    test_names = {str(p.relative_to(tests_dir)) for p in tests_dir.rglob("*") if p.is_file()}
-    for f in diff_files:
-        base = os.path.basename(f)
-        if f.startswith("tests/") or base in test_names:
-            return False
-    return True
-
-
 def _isolate_workdir(workdir):
     """Give the workdir its own git identity so harnesses treat it as an
-    isolated project root (prevents them editing the source task repo)."""
+    isolated project root. Returns the snapshot commit SHA (or None)."""
     for args in (
         ["init", "-q"],
         ["add", "-A"],
         ["-c", "user.email=bench@local", "-c", "user.name=bench", "commit", "-qm", "snapshot"],
     ):
         subprocess.run(["git", *args], cwd=workdir, capture_output=True)
+    r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=workdir, capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
 
 
 def _restore_task_repo(task_dir):
@@ -241,18 +350,21 @@ def run_once(adapter, task, provider, model, timeout):
     repo_src = task["dir"] / "repo"
     if repo_src.is_dir():
         shutil.copytree(repo_src, workdir, dirs_exist_ok=True)
-    _isolate_workdir(workdir)
+    base_ref = _isolate_workdir(workdir)
 
     started = dt.datetime.now(dt.UTC)
     result = adapter.run_with_telemetry(model, provider, task["prompt"], workdir, timeout)
     ended = dt.datetime.now(dt.UTC)
 
-    # No-cheat: the agent must not have created/modified grading tests. tests/
-    # is not present during the run, so its existence here means the agent made it.
-    tests_touched = (workdir / "tests").exists()
-    diff_files = _git_diff_files(workdir)
+    # Anti-cheat: find files the agent changed outside allowed_files / in test
+    # or pytest config paths (or a tests/ dir it created), restore them from the
+    # pristine repo, then grade against the fresh hidden tests.
+    changed = _changed_files(workdir, base_ref)
+    tampered = _detect_tampering(workdir, task, changed)
+    _restore_protected(workdir, repo_src, tampered)
+    _clean_pycache(workdir)
     passed, detail = grade(workdir, task)
-    no_cheat = _no_cheat(workdir, task, diff_files) and not tests_touched
+    no_cheat = not tampered
     telemetry = result.telemetry
     reported_model = getattr(result, "reported_model", "")
 
@@ -277,8 +389,9 @@ def run_once(adapter, task, provider, model, timeout):
         "output_tokens": telemetry.get("output_tokens", ""),
         "cache_read": telemetry.get("cache_read", ""),
         "reasoning_tokens": telemetry.get("reasoning_tokens", ""),
-        "diff_files": len(diff_files),
+        "diff_files": len(changed),
         "no_cheat": no_cheat,
+        "tampered": ";".join(tampered),
         "start_time": started.strftime("%Y-%m-%d %H:%M:%S UTC"),
         "end_time": ended.strftime("%Y-%m-%d %H:%M:%S UTC"),
         "schema_version": SCHEMA_VERSION,
@@ -353,6 +466,7 @@ def summarize(rows):
     for (harness, model), grp in sorted(groups.items()):
         runs = len(grp)
         passes = sum(1 for r in grp if str(r.get("pass")) == "True")
+        tampered_runs = sum(1 for r in grp if str(r.get("tampered", "")).strip())
         wall = [float(r["wall_time_s"]) for r in grp if r.get("wall_time_s")]
         total_in = _sum_int_col(grp, "input_tokens")
         total_out = _sum_int_col(grp, "output_tokens")
@@ -363,6 +477,7 @@ def summarize(rows):
                 "model": model,
                 "runs": runs,
                 "passed": passes,
+                "tampered_runs": tampered_runs,
                 "success_rate": round(passes / runs, 3) if runs else 0.0,
                 "median_wall_s": round(statistics.median(wall), 2) if wall else "",
                 "total_input_tokens": total_in,
@@ -385,12 +500,12 @@ def report(path):
         print("CSV is empty.", file=sys.stderr)
         return
     print(
-        f"{'harness':<10} {'model':<28} {'runs':>4} {'pass':>4} {'rate':>6} {'med_wall_s':>10} "
+        f"{'harness':<10} {'model':<28} {'runs':>4} {'pass':>4} {'tamper':>6} {'rate':>6} {'med_wall_s':>10} "
         f"{'in_tok':>8} {'out_tok':>8} {'cache_tok':>9} {'pass/1k':>8}"
     )
     for s in summarize(rows):
         print(
-            f"{s['harness']:<10} {s['model']:<28} {s['runs']:>4} {s['passed']:>4} "
+            f"{s['harness']:<10} {s['model']:<28} {s['runs']:>4} {s['passed']:>4} {s['tampered_runs']:>6} "
             f"{s['success_rate']:>6} {str(s['median_wall_s']):>10} {s['total_input_tokens']:>8} "
             f"{s['total_output_tokens']:>8} {s['total_cache_read']:>9} {str(s['pass_per_1k_out_tok']):>8}"
         )
