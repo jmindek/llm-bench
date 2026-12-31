@@ -167,19 +167,19 @@ class TestCloudOnly:
         cfg.write_text("not json")
         assert h.load_cloud_only(cfg) == {}
 
-    def test_split_skips_unpinned_cloud_only(self, tmp_path):
+    def test_split_skips_cloud_only(self, tmp_path):
         cfg = tmp_path / "harnesses.json"
         cfg.write_text('{"cloud_only": {"agy": {"reason": "cloud only"}}}')
-        runnable, skipped = h.split_cloud_only(["omp", "agy", "pi"], explicit_models=set(), path=cfg)
+        runnable, skipped = h.split_cloud_only(["omp", "agy", "pi"], path=cfg)
         assert runnable == ["omp", "pi"]
         assert skipped == [("agy", "cloud only")]
 
-    def test_split_keeps_explicit_cloud_only(self, tmp_path):
+    def test_split_always_skips_cloud_only(self, tmp_path):
         cfg = tmp_path / "harnesses.json"
         cfg.write_text('{"cloud_only": {"agy": {"reason": "cloud only"}}}')
-        runnable, skipped = h.split_cloud_only(["omp", "agy"], explicit_models={"agy"}, path=cfg)
-        assert runnable == ["omp", "agy"]
-        assert skipped == []
+        runnable, skipped = h.split_cloud_only(["omp", "agy"], path=cfg)
+        assert runnable == ["omp"]
+        assert skipped == [("agy", "cloud only")]
 
     def test_repo_config_marks_agy(self):
         cloud = h.load_cloud_only()

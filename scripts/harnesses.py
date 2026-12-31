@@ -294,20 +294,18 @@ def load_cloud_only(path=CLOUD_ONLY_CONFIG):
     return out
 
 
-def split_cloud_only(requested, explicit_models=(), path=CLOUD_ONLY_CONFIG):
+def split_cloud_only(requested, path=CLOUD_ONLY_CONFIG):
     """Split requested harness names into (runnable, skipped).
 
-    A harness marked cloud-only can only run cloud models, so it cannot inherit
-    a local model from the first harness. It is skipped unless it has an
-    explicit model assigned (name in explicit_models).
+    Harnesses marked cloud-only in the config are always skipped (with their
+    reason), regardless of any model passed on the command line.
 
     Returns (runnable_names, skipped) where skipped is [(name, reason)].
     """
     cloud_only = load_cloud_only(path)
-    explicit = set(explicit_models)
     runnable, skipped = [], []
     for name in requested:
-        if name in cloud_only and name not in explicit:
+        if name in cloud_only:
             skipped.append((name, cloud_only[name]))
         else:
             runnable.append(name)
