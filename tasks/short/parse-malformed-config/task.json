@@ -1,0 +1,8 @@
+{
+  "id": "parse-malformed-config",
+  "suite": "short",
+  "prompt": "parse_port in config.py raises on malformed input. Change it to return -1 for non-numeric or empty values, while still returning the integer for valid ports.",
+  "test_command": "python3 -m pytest -q",
+  "timeout": 120,
+  "allowed_files": ["config.py"]
+}

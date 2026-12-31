@@ -1,0 +1,8 @@
+{
+  "id": "fix-failing-test",
+  "suite": "short",
+  "prompt": "The test test_math.py currently fails. Fix the bug in math_utils.py so that add() returns the sum of a and b, then all tests pass.",
+  "test_command": "python3 -m pytest -q",
+  "timeout": 120,
+  "allowed_files": ["math_utils.py"]
+}

@@ -1,0 +1,8 @@
+{
+  "id": "long-refactor",
+  "suite": "long",
+  "prompt": "Rename the setting DEBUG_FLAG to VERBOSE_MODE in settings.py and update every module that imports or uses it so the package still works. All modules must import cleanly.",
+  "test_command": "python3 -m pytest -q",
+  "timeout": 240,
+  "allowed_files": ["settings.py", "auth.py", "cache.py", "api.py", "db.py", "log.py"]
+}

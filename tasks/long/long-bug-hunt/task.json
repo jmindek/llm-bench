@@ -1,0 +1,8 @@
+{
+  "id": "long-bug-hunt",
+  "suite": "long",
+  "prompt": "The test suite is failing because exactly one module contains a subtle bug. Find it and fix it so all tests pass. Do not modify any other module.",
+  "test_command": "python3 -m pytest -q",
+  "timeout": 240,
+  "allowed_files": ["*.py"]
+}
