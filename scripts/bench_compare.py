@@ -14,6 +14,7 @@ Usage:
 import argparse
 import csv
 import datetime as dt
+import ipaddress
 import json
 import os
 import random
@@ -90,6 +91,32 @@ def is_excluded_provider(provider, patterns=None):
         patterns = load_excluded_providers()
     haystack = f"{provider.get('name', '')} {provider.get('url', '')}".lower()
     return any(pat in haystack for pat in patterns)
+
+
+LOCAL_HOSTNAMES = ("localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal")
+LOCAL_SUFFIXES = (".localhost", ".local", ".lan", ".internal", ".home.arpa")
+
+
+def is_local_url(url):
+    """True if the URL host is loopback, a private IP, or a local-only hostname."""
+    try:
+        host = (urlparse(url).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host in LOCAL_HOSTNAMES or host.endswith(LOCAL_SUFFIXES):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_private or ip.is_link_local
+    except ValueError:
+        return False
+
+
+def is_local_provider(provider):
+    """True if the provider endpoint is on this machine / local network."""
+    return is_local_url(provider.get("url", ""))
 
 
 CSV_COLUMNS = [
@@ -288,7 +315,7 @@ def discover_providers(ask_permission=True, no_scan=False):
             pass
 
     patterns = load_excluded_providers()
-    return [p for p in providers if not is_excluded_provider(p, patterns)]
+    return [p for p in providers if not is_excluded_provider(p, patterns) and is_local_provider(p)]
 
 
 def _iter_config_files(root, max_depth=MAX_SCAN_DEPTH):
