@@ -1,0 +1,8 @@
+{
+  "id": "rename-across-files",
+  "suite": "short",
+  "prompt": "Rename the function get_sum to compute_sum in pricing.py, and update every import and usage across the codebase so nothing breaks.",
+  "test_command": "python3 -m pytest -q",
+  "timeout": 120,
+  "allowed_files": ["pricing.py", "invoice.py", "report.py"]
+}

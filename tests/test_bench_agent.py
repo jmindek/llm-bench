@@ -12,11 +12,11 @@ import bench_agent as ba
 
 
 def _starter_task():
-    tasks = ba.load_tasks("short")
-    assert tasks, "starter task missing"
-    task = ba.load_task(tasks[0])
+    task_dir = ba.TASKS_DIR / "short" / "fix-failing-test"
+    assert (task_dir / "task.json").is_file(), "starter task missing"
+    task = ba.load_task(task_dir)
     task["suite"] = "short"
-    task["id"] = tasks[0].name
+    task["id"] = "fix-failing-test"
     return task
 
 
@@ -146,6 +146,55 @@ class TestRunOnce:
         result = ba.run_once(FakeAdapter(), task, "p", "m", 30)
         assert result["pass"] is True
         assert result["no_cheat"] is True
+
+
+class TestAggregation:
+    def test_summarize_groups(self):
+        rows = [
+            {"harness": "opencode", "model": "m1", "pass": "True", "wall_time_s": "2.0", "output_tokens": "100"},
+            {"harness": "opencode", "model": "m1", "pass": "False", "wall_time_s": "4.0", "output_tokens": "200"},
+            {"harness": "agy", "model": "m2", "pass": "True", "wall_time_s": "3.0", "output_tokens": "50"},
+        ]
+        summary = ba.summarize(rows)
+        by_key = {(s["harness"], s["model"]): s for s in summary}
+        assert by_key[("opencode", "m1")]["runs"] == 2
+        assert by_key[("opencode", "m1")]["passed"] == 1
+        assert by_key[("opencode", "m1")]["success_rate"] == 0.5
+        assert by_key[("opencode", "m1")]["median_wall_s"] == 3.0
+        assert by_key[("opencode", "m1")]["total_output_tokens"] == 300
+        assert by_key[("agy", "m2")]["success_rate"] == 1.0
+
+    def test_report_runs(self, capsys):
+        out = tempfile.mktemp(suffix=".csv")
+        try:
+            ba.write_csv_rows(
+                [{"harness": "opencode", "model": "m1", "task_id": "t", "pass": True, "wall_time_s": 1.0}], out
+            )
+            ba.report(out)
+            assert "opencode" in capsys.readouterr().out
+        finally:
+            import os
+
+            os.remove(out)
+
+
+class TestSuggest:
+    def test_suggest_picks_best_tps(self):
+        out = tempfile.mktemp(suffix=".csv")
+        try:
+            with open(out, "w", newline="") as f:
+                f.write("provider,model,avg_gen_tps\n")
+                f.write("mlx,model-a,30\n")
+                f.write("vllm,model-b,80\n")
+                f.write("mlx,model-c,50\n")
+            assert ba.suggest_provider_model(out) == ("vllm", "model-b")
+        finally:
+            import os
+
+            os.remove(out)
+
+    def test_suggest_missing_csv(self):
+        assert ba.suggest_provider_model("/nonexistent/csv.csv") is None
 
 
 class TestParseArgs:

@@ -236,6 +236,78 @@ def write_csv_rows(rows, csv_path=DEFAULT_OUT):
             w.writerow(out)
 
 
+def summarize(rows):
+    """Aggregate CSV rows per (harness, model)."""
+    import statistics
+
+    groups = {}
+    for r in rows:
+        key = (r.get("harness", ""), r.get("model", ""))
+        groups.setdefault(key, []).append(r)
+
+    summary = []
+    for (harness, model), grp in sorted(groups.items()):
+        runs = len(grp)
+        passes = sum(1 for r in grp if str(r.get("pass")) == "True")
+        wall = [float(r["wall_time_s"]) for r in grp if r.get("wall_time_s")]
+        out_tok = [int(r["output_tokens"]) for r in grp if str(r.get("output_tokens", "")).isdigit()]
+        total_out = sum(out_tok)
+        summary.append(
+            {
+                "harness": harness,
+                "model": model,
+                "runs": runs,
+                "passed": passes,
+                "success_rate": round(passes / runs, 3) if runs else 0.0,
+                "median_wall_s": round(statistics.median(wall), 2) if wall else "",
+                "total_output_tokens": total_out,
+                "pass_per_1k_out_tok": round(passes / (total_out / 1000), 3) if total_out else "",
+            }
+        )
+    return summary
+
+
+def report(path):
+    """Read an agent-bench CSV and print a per-(harness, model) summary."""
+    if not os.path.exists(path):
+        print(f"No CSV at {path}.", file=sys.stderr)
+        return
+    with open(path, newline="") as f:
+        rows = list(csv.DictReader(f))
+    if not rows:
+        print("CSV is empty.", file=sys.stderr)
+        return
+    print(
+        f"{'harness':<10} {'model':<28} {'runs':>4} {'pass':>4} {'rate':>6} {'med_wall_s':>10} {'out_tok':>8} {'pass/1k':>8}"
+    )
+    for s in summarize(rows):
+        print(
+            f"{s['harness']:<10} {s['model']:<28} {s['runs']:>4} {s['passed']:>4} "
+            f"{s['success_rate']:>6} {str(s['median_wall_s']):>10} {s['total_output_tokens']:>8} {str(s['pass_per_1k_out_tok']):>8}"
+        )
+
+
+PROVIDER_BENCH_CSV = str(TASKS_DIR.parent / "model-provider-benchmarks.csv")
+
+
+def suggest_provider_model(path=PROVIDER_BENCH_CSV):
+    """Read the provider-bench CSV and return (provider, model) with best avg_gen_tps."""
+    if not os.path.exists(path):
+        return None
+    best = None
+    best_tps = -1.0
+    with open(path, newline="") as f:
+        for r in csv.DictReader(f):
+            try:
+                tps = float(r.get("avg_gen_tps") or 0)
+            except ValueError:
+                continue
+            if tps > best_tps:
+                best_tps = tps
+                best = (r.get("provider", ""), r.get("model", ""))
+    return best
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description="Coding-agent benchmark runner")
     p.add_argument("--harnesses", help="Comma-separated harnesses (opencode,agy,pi); prompts if unset")
@@ -247,6 +319,10 @@ def parse_args(argv=None):
         "--timeout", type=float, default=DEFAULT_TIMEOUT, help=f"Per-run timeout (default {DEFAULT_TIMEOUT})"
     )
     p.add_argument("--out", default=DEFAULT_OUT, help="Agent-bench CSV path")
+    p.add_argument("--report", action="store_true", help="Print a summary of the CSV and exit (no runs)")
+    p.add_argument(
+        "--suggest", action="store_true", help="Print the best provider/model from the provider-bench CSV and exit"
+    )
     return p.parse_args(argv)
 
 
@@ -265,6 +341,16 @@ def _select_harnesses(arg):
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.report:
+        report(args.out)
+        return
+    if args.suggest:
+        best = suggest_provider_model()
+        if best:
+            print(f"provider={best[0]} model={best[1]}")
+        else:
+            print(f"No provider-bench CSV at {PROVIDER_BENCH_CSV}. Run bench_compare.py first.", file=sys.stderr)
+        return
     harness_names = _select_harnesses(args.harnesses)
     if not harness_names:
         print("No harnesses available.", file=sys.stderr)

@@ -1,0 +1,8 @@
+{
+  "id": "fix-type-error",
+  "suite": "short",
+  "prompt": "format_total in display.py raises a TypeError for numeric amounts. Fix it so it returns 'Total: <amount>' for any numeric input without raising.",
+  "test_command": "python3 -m pytest -q",
+  "timeout": 120,
+  "allowed_files": ["display.py"]
+}
