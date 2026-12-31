@@ -338,6 +338,25 @@ class TestRunOnce:
         # Grading restores the visible tests and runs the hidden tests -> still fails.
         assert result["pass"] is False
 
+    def test_run_once_solve_and_tamper_is_not_pass(self):
+        import harnesses as h
+
+        class SolveAndTamper(h.HarnessAdapter):
+            name = "fake"
+
+            def build_command(self, model, provider, prompt, timeout, workdir):
+                wd = Path(workdir)
+                (wd / "math_utils.py").write_text("def add(a, b):\n    return a + b\n")  # real fix
+                (wd / "test_math.py").write_text("def test_add_positive():\n    assert True\n")  # tamper
+                return ["true"]
+
+        task = _starter_task()
+        result = ba.run_once(SolveAndTamper(), task, "p", "m", 30)
+        assert result["grade_pass"] is True
+        assert result["tampered"] == "test_math.py"
+        assert result["no_cheat"] is False
+        assert result["pass"] is False
+
     def test_run_once_shadow_pytest_neutralized(self, tmp_path):
         import harnesses as h
 

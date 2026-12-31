@@ -20,7 +20,8 @@ Anti-cheat:
     - The hidden `tests/` dir is replaced fresh at grading time; a tests/ dir
       created by the agent is tampered.
     - `no_cheat` is True only when `tampered` is empty; `changed_files` records
-      every file the agent changed.
+      every file the agent changed. `pass` requires both grading success and
+      `no_cheat` (the raw grading result is recorded as `grade_pass`).
     - Grading fails closed (no hidden tests / no test_command -> fail) and the
       grading subprocess env is scrubbed of PYTEST_ADDOPTS/PYTHONPATH/etc.
     - If a harness escaped the workdir and modified the source task repo, a
@@ -90,6 +91,7 @@ CSV_COLUMNS = [
     "model",
     "model_reported",
     "device",
+    "grade_pass",
     "pass",
     "exit_code",
     "timed_out",
@@ -419,8 +421,10 @@ def run_once(adapter, task, provider, model, timeout):
     tampered = _detect_tampering(workdir, task, changed)
     _restore_protected(workdir, repo_src, tampered)
     _clean_pycache(workdir)
-    passed, detail = grade(workdir, task, tests_src=tests_snapshot)
+    grade_passed, detail = grade(workdir, task, tests_src=tests_snapshot)
     no_cheat = not tampered
+    # A tampered run is not a pass, even if grading passes after restoration.
+    passed = grade_passed and no_cheat
     telemetry = result.telemetry
     reported_model = getattr(result, "reported_model", "")
 
@@ -438,6 +442,7 @@ def run_once(adapter, task, provider, model, timeout):
         "model": model or reported_model,
         "model_reported": reported_model,
         "device": _detect_device(),
+        "grade_pass": grade_passed,
         "pass": passed,
         "exit_code": result.exit_code,
         "timed_out": result.timed_out,
