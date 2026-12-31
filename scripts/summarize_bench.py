@@ -4,14 +4,16 @@
 Reads one row per (harness, task, repeat) from agent-benchmarks.csv and writes
 agent-benchmark-summary.csv with one row per run_id:
 
-    run_id, model_name, top_harness, top_harness_mh_value,
+    run_id, model_name, model_speed, top_harness, top_harness_mh_value,
     runner_up, runner_up_mh_value, losers, explanation
 
-The ``explanation`` column is a <=50-word, data-derived note that helps pick
-future models/harnesses: it reports model prefill/decode speed (matched from
-model-provider-benchmarks.csv when available), prompt-cache hit rate, the
-winner vs runner-up delta, and what that implies (e.g. fast prefill makes large
-system prompts cheap, so a high-token harness is not penalized).
+The ``model_speed`` column is model-level only (not harness-specific) and comes
+from matching the model name against model-provider-benchmarks.csv (prefill tok/s,
+decode tok/s, TTFT, and whether fast prefill makes large system prompts cheap).
+
+The ``explanation`` column is a <=50-word, harness-level note that helps pick
+future models/harnesses: prompt-cache hit rate, winner vs runner-up wall/output
+delta, what drove the win, and advice for choosing models/harnesses.
 
 Scoring (higher is better -- the "model-harness value"):
     For each (harness, task) pair in a run:
@@ -48,6 +50,7 @@ HIGH_CACHE_PCT = 50.0
 SUMMARY_COLUMNS = [
     "run_id",
     "model_name",
+    "model_speed",
     "top_harness",
     "top_harness_mh_value",
     "runner_up",
@@ -204,8 +207,23 @@ def _fit_clauses(clauses, max_words=MAX_EXPLANATION_WORDS):
     return " ".join(out)
 
 
+def _model_speed(speed):
+    """Model-level speed note (not harness-specific), or '' when speed unknown."""
+    if not speed:
+        return ""
+    pp = _to_float(speed.get("pp16k"))
+    tps = _to_float(speed.get("decode_tps"))
+    ttft = _to_float(speed.get("ttft_s"))
+    parts = [f"Prefill {pp:.0f} tok/s, decode {tps:.0f} tok/s, TTFT {ttft:.2f}s."]
+    if pp >= FAST_PREFILL_TOKPS:
+        parts.append("Fast prefill makes large system prompts cheap.")
+    elif pp > 0:
+        parts.append("Slow prefill makes large system prompts costly.")
+    return " ".join(parts)
+
+
 def _explain(run_rows, summary_row, speed):
-    """Build a <=50-word, data-derived explanation for one run."""
+    """Build a <=50-word, harness-level explanation for one run."""
     top = summary_row["top_harness"]
     runner = summary_row["runner_up"]
     aggs = _harness_aggregates(run_rows)
@@ -214,15 +232,6 @@ def _explain(run_rows, summary_row, speed):
 
     clauses = []
     pp = _to_float((speed or {}).get("pp16k"))
-    tps = _to_float((speed or {}).get("decode_tps"))
-    ttft = _to_float((speed or {}).get("ttft_s"))
-    if speed:
-        clauses.append(f"Prefill {pp:.0f} tok/s, decode {tps:.0f} tok/s, TTFT {ttft:.2f}s.")
-        if pp >= FAST_PREFILL_TOKPS:
-            clauses.append("Fast prefill makes large system prompts cheap.")
-        elif pp > 0:
-            clauses.append("Slow prefill makes large system prompts costly.")
-
     best_cache = max(aggs.items(), key=lambda kv: kv[1]["cache_pct"], default=("", {"cache_pct": 0.0}))
     if best_cache[1]["cache_pct"] > 0:
         clauses.append(f"{best_cache[0]} cached {best_cache[1]['cache_pct']:.0f}% of prompt.")
@@ -318,9 +327,11 @@ def summarize_rows(rows, wall_weight=0.6, input_weight=0.2, output_weight=0.2, p
         losers = ranked[2:] if len(ranked) > 2 else []
 
         model_name = _run_model_name(run_rows)
+        speed = _speed_for_model(model_name, speeds)
         summary_row = {
             "run_id": run_id,
             "model_name": model_name,
+            "model_speed": _model_speed(speed),
             "top_harness": top,
             "top_harness_mh_value": round(mh.get(top, 0.0), 4),
             "runner_up": runner,
@@ -328,7 +339,7 @@ def summarize_rows(rows, wall_weight=0.6, input_weight=0.2, output_weight=0.2, p
             "losers": ";".join(losers),
             "_scores": {h: round(v, 4) for h, v in mh.items()},
         }
-        summary_row["explanation"] = _explain(run_rows, summary_row, _speed_for_model(model_name, speeds))
+        summary_row["explanation"] = _explain(run_rows, summary_row, speed)
         summary.append(summary_row)
     return summary
 
@@ -352,6 +363,8 @@ def print_summary(summary):
             f"runner-up {s['runner_up']} ({s['runner_up_mh_value']}) | "
             f"losers {s['losers'] or '-'} | scores: {scores}"
         )
+        if s.get("model_speed"):
+            print(f"  model speed: {s['model_speed']}")
         if s.get("explanation"):
             print(f"  why: {s['explanation']}")
 

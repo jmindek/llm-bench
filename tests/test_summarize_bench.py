@@ -174,32 +174,34 @@ class TestExplanation:
         assert s["explanation"]
         assert len(s["explanation"].split()) <= 50
 
-    def test_fast_prefill_clause_and_advice(self):
+    def test_fast_prefill_model_speed_and_advice(self):
         rows = [_row("a", wall="1.0"), _row("b", wall="2.0")]
         rows[0]["cache_read"] = "900"  # 90% cached -> high-cache advice applies
         speeds = {"swift-qwen4-35b-a3b": {"ttft_s": 0.05, "decode_tps": 218.0, "pp16k": 50404.0, "pp32k": 97915.0}}
         s = sb.summarize_rows(rows, speeds=speeds)[0]
-        assert "Prefill 50404 tok/s" in s["explanation"]
-        assert "Fast prefill makes large system prompts cheap." in s["explanation"]
+        assert "Prefill 50404 tok/s" in s["model_speed"]
+        assert "Fast prefill makes large system prompts cheap." in s["model_speed"]
+        assert "Prefill" not in s["explanation"]
         assert "Prefer fast-prefill, high-cache models" in s["explanation"]
 
     def test_fast_prefill_without_cache_omits_high_cache_advice(self):
         rows = [_row("a", wall="1.0"), _row("b", wall="2.0")]
         speeds = {"swift-qwen4-35b-a3b": {"ttft_s": 0.05, "decode_tps": 218.0, "pp16k": 50404.0, "pp32k": 97915.0}}
         s = sb.summarize_rows(rows, speeds=speeds)[0]
-        assert "Fast prefill makes large system prompts cheap." in s["explanation"]
+        assert "Fast prefill makes large system prompts cheap." in s["model_speed"]
         assert "Prefer fast-prefill, high-cache models" not in s["explanation"]
 
-    def test_slow_prefill_clause_and_advice(self):
+    def test_slow_prefill_model_speed_and_advice(self):
         rows = [_row("a", wall="1.0"), _row("b", wall="2.0")]
         speeds = {"swift-qwen4-35b-a3b": {"ttft_s": 0.03, "decode_tps": 244.0, "pp16k": 2146.0, "pp32k": 0.0}}
         s = sb.summarize_rows(rows, speeds=speeds)[0]
-        assert "Slow prefill makes large system prompts costly." in s["explanation"]
+        assert "Slow prefill makes large system prompts costly." in s["model_speed"]
         assert "Slow prefill: keep prompts small or heavily cached." in s["explanation"]
 
     def test_explanation_without_speed(self):
         rows = [_row("a", wall="1.0"), _row("b", wall="2.0")]
         s = sb.summarize_rows(rows, speeds={})[0]
+        assert s["model_speed"] == ""
         assert "Prefill" not in s["explanation"]
         assert s["explanation"]
 
