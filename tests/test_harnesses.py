@@ -10,14 +10,14 @@ import harnesses as h
 
 class TestAdapterRegistry:
     def test_get_adapter_known(self):
-        for name in ("opencode", "agy", "omp", "pi"):
+        for name in ("opencode", "agy", "aider", "omp", "pi"):
             assert h.get_adapter(name) is not None
 
     def test_get_adapter_unknown(self):
         assert h.get_adapter("nope") is None
 
     def test_adapters_cover_registry(self):
-        assert set(h.ADAPTERS) == {"opencode", "agy", "omp", "pi"}
+        assert set(h.ADAPTERS) == {"opencode", "agy", "aider", "omp", "pi"}
 
 
 class TestCommandBuilding:
@@ -61,8 +61,39 @@ class TestCommandBuilding:
         cmd = h.OmpAdapter().build_command("swift-qwen4-35b-a3b", "litellm", "fix it", 60, ".")
         assert "--provider" in cmd and "litellm" in cmd
 
+    def test_aider_command(self, tmp_path):
+        (tmp_path / "math_utils.py").write_text("x = 1\n")
+        (tmp_path / "test_math.py").write_text("y = 2\n")
+        cmd = h.AiderAdapter().build_command("swift-qwen4-35b-a3b", "", "fix it", 60, str(tmp_path))
+        assert "--message" in cmd and "fix it" in cmd
+        assert "--model" in cmd and "openai/swift-qwen4-35b-a3b" in cmd
+        assert "--yes-always" in cmd
+        assert "--no-git" in cmd
+        assert "--openai-api-base" in cmd
+        assert "--file" in cmd
+        files = [cmd[i + 1] for i, a in enumerate(cmd) if a == "--file"]
+        assert files == ["math_utils.py", "test_math.py"]
+        # hidden/git files excluded
+        assert all(not f.startswith(".") for f in files)
+
+    def test_aider_command_keeps_openai_prefix(self, tmp_path):
+        cmd = h.AiderAdapter().build_command("openai/m1", "", "fix it", 60, str(tmp_path))
+        assert "openai/m1" in cmd
+        assert "openai/openai/m1" not in cmd
+
+    def test_aider_workdir_files_excludes_hidden(self, tmp_path):
+        (tmp_path / "a.py").write_text("x = 1\n")
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "sub" / "b.py").write_text("y = 2\n")
+        (tmp_path / ".git").mkdir()
+        (tmp_path / ".git" / "HEAD").write_text("ref\n")
+        (tmp_path / "__pycache__").mkdir()
+        (tmp_path / "__pycache__" / "a.cpython-312.pyc").write_text("z\n")
+        (tmp_path / ".aider.chat.history.md").write_text("h\n")
+        assert h._workdir_files(tmp_path) == ["a.py", "sub/b.py"]
+
     def test_empty_model_omits_model_flag(self):
-        for cls in (h.OpenCodeAdapter, h.AgyAdapter, h.OmpAdapter, h.PiAdapter):
+        for cls in (h.OpenCodeAdapter, h.AgyAdapter, h.AiderAdapter, h.OmpAdapter, h.PiAdapter):
             cmd = cls().build_command("", "", "fix it", 60, ".")
             assert "--model" not in cmd
 
@@ -151,6 +182,24 @@ class TestModelExtraction:
         with patch("harnesses.subprocess.run", return_value=proc):
             res = h.PiAdapter().run_with_telemetry("m1", "", "prompt", ".", 30)
         assert res.reported_model == "m1"
+
+
+class TestAiderOutput:
+    def test_parse_model(self):
+        out = "Aider v0.86.2\nModel: openai/swift-qwen4-35b-a3b with whole edit format\n"
+        assert h.AiderAdapter().parse_model(out) == "swift-qwen4-35b-a3b"
+
+    def test_parse_model_none(self):
+        assert h.AiderAdapter().parse_model("no model line") is None
+
+    def test_parse_telemetry(self):
+        out = "Model: openai/m with whole edit format\nTokens: 667 sent, 109 received.\nApplied edit\n"
+        u = h.AiderAdapter().parse_telemetry(out)
+        assert u["input_tokens"] == 667
+        assert u["output_tokens"] == 109
+
+    def test_parse_telemetry_none(self):
+        assert h.AiderAdapter().parse_telemetry("no token line") == {}
 
 
 class TestCloudOnly:

@@ -5,6 +5,9 @@ captures telemetry. Invocations were verified against the installed CLIs:
 
   agy       agy --print=<prompt> --model <m> --output-format json
             --print-timeout <t>s --dangerously-skip-permissions
+  aider     aider --yes-always --no-git --no-auto-commits ... --openai-api-base
+            <url> --openai-api-key <key> --message <prompt>
+            --model openai/<m> --file <file> ...
   opencode  opencode run --model provider/model --format json --auto <message>
   omp       omp --print --mode json --no-session --no-extensions --no-skills
             --no-rules --no-context-files --auto-approve --model <m>
@@ -19,6 +22,7 @@ stdout is always retained so the runner can re-parse or archive it.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -256,10 +260,87 @@ class OmpAdapter(HarnessAdapter):
         return _extract_model(stdout)
 
 
+class AiderAdapter(HarnessAdapter):
+    name = "aider"
+    DEFAULT_API_BASE = "http://127.0.0.1:4000/v1"
+
+    def binary(self):
+        return shutil.which("aider") or "/Users/jerrymindek/.local/bin/aider"
+
+    def build_command(self, model, provider, prompt, timeout, workdir):
+        # aider talks to OpenAI-compatible endpoints; we point it at the local
+        # litellm proxy (or OPENAI_API_BASE) and prefix the model with openai/.
+        api_base = os.environ.get("OPENAI_API_BASE") or self.DEFAULT_API_BASE
+        api_key = os.environ.get("LITELLM_MASTER_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+        cmd = [
+            self.binary(),
+            "--yes-always",
+            "--no-git",
+            "--no-auto-commits",
+            "--no-dirty-commits",
+            "--no-auto-lint",
+            "--no-auto-test",
+            "--no-show-model-warnings",
+            "--no-check-model-accepts-settings",
+            "--no-check-update",
+            "--no-show-release-notes",
+            "--analytics-disable",
+            "--no-pretty",
+            "--input-history-file",
+            "/dev/null",
+            "--chat-history-file",
+            "/dev/null",
+            "--openai-api-base",
+            api_base,
+            "--openai-api-key",
+            api_key,
+            "--message",
+            prompt,
+        ]
+        if model:
+            cmd += ["--model", model if model.startswith("openai/") else f"openai/{model}"]
+        for rel in _workdir_files(workdir):
+            cmd += ["--file", rel]
+        return cmd
+
+    def parse_model(self, stdout):
+        m = re.search(r"^Model:\s+(\S+)", stdout, re.MULTILINE)
+        if not m:
+            return None
+        model = m.group(1)
+        return model.split("/", 1)[1] if model.startswith("openai/") else model
+
+    def parse_telemetry(self, stdout):
+        usage = {"input_tokens": 0, "output_tokens": 0, "cache_read": 0, "reasoning_tokens": 0}
+        found = False
+        for m in re.finditer(r"Tokens:\s+(\d+)\s+sent,\s+(\d+)\s+received", stdout):
+            found = True
+            usage["input_tokens"] += int(m.group(1))
+            usage["output_tokens"] += int(m.group(2))
+        return usage if found else {}
+
+
+def _workdir_files(workdir):
+    """Relative paths of non-hidden files under workdir (for aider --file)."""
+    root = Path(workdir)
+    out = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root)
+        if any(part == ".git" or part == "__pycache__" or part.startswith(".aider") for part in rel.parts):
+            continue
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        out.append(str(rel))
+    return out
+
+
 ADAPTERS = {
-    "opencode": OpenCodeAdapter,
+    "aider": AiderAdapter,
     "agy": AgyAdapter,
     "omp": OmpAdapter,
+    "opencode": OpenCodeAdapter,
     "pi": PiAdapter,
 }
 
