@@ -26,6 +26,7 @@ class TestCommandBuilding:
     def test_opencode_command(self):
         cmd = h.OpenCodeAdapter().build_command("mlx/devstral", "mlx", "fix it", 60, ".")
         assert cmd[1] == "run"
+        assert "--standalone" in cmd
         assert "--model" in cmd and "mlx/devstral" in cmd
         assert "--format" in cmd and "json" in cmd
         assert "--auto" in cmd
@@ -369,6 +370,20 @@ class TestRun:
         assert kwargs["env"]["PWD"] == "/tmp/workdir"
         assert kwargs["env"]["OLDPWD"] == "/tmp/workdir"
         assert kwargs["cwd"] == "/tmp/workdir"
+
+    def test_opencode_isolates_data_home(self):
+        proc = MagicMock(returncode=0, stdout="", stderr="")
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["data_home"] = kwargs["env"]["XDG_DATA_HOME"]
+            captured["existed"] = Path(captured["data_home"]).is_dir()
+            return proc
+
+        with patch("harnesses.subprocess.run", side_effect=fake_run):
+            h.OpenCodeAdapter().run("m", "p", "prompt", "/tmp/workdir", 30)
+        assert captured["existed"] is True
+        assert not Path(captured["data_home"]).exists()
 
     def test_run_timeout(self):
         import subprocess

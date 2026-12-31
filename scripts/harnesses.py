@@ -9,7 +9,8 @@ captures telemetry. Invocations were verified against the installed CLIs:
             <url> --openai-api-key <key> --message <prompt>
             --model openai/<m> --file <file> ...
   llx       llx exec --json -y --timeout <t> --model <m> --provider <p> <prompt>
-  opencode  opencode run --model provider/model --format json --auto <message>
+  opencode  opencode run --standalone --model provider/model --format json
+            --auto <message>   (with XDG_DATA_HOME isolated per run)
   omp       omp --print --mode json --no-session --no-extensions --no-skills
             --no-rules --no-context-files --auto-approve --model <m>
             [--provider <p>] <prompt>
@@ -139,12 +140,28 @@ class OpenCodeAdapter(HarnessAdapter):
 
     def build_command(self, model, provider, prompt, timeout, workdir):
         # opencode run pins the model as provider/model; --auto approves tools.
-        # Omit --model when empty so opencode uses its configured default.
-        cmd = [self.binary(), "run"]
+        # --standalone uses a private server (the background one is shared
+        # across runs); omit --model when empty so opencode uses its default.
+        cmd = [self.binary(), "run", "--standalone"]
         if model:
             cmd += ["--model", model]
         cmd += ["--format", "json", "--auto", prompt]
         return cmd
+
+    def extra_env(self, workdir):
+        # Isolate opencode's data dir (session DB, snapshots) per run so repeats
+        # cannot reuse state. Config (~/.config/opencode) stays shared.
+        self._data_dir = Path(tempfile.mkdtemp(prefix="opencode-data-"))
+        return {"XDG_DATA_HOME": str(self._data_dir)}
+
+    def run(self, model, provider, prompt, workdir, timeout):
+        self._data_dir = None
+        try:
+            return super().run(model, provider, prompt, workdir, timeout)
+        finally:
+            if self._data_dir:
+                shutil.rmtree(self._data_dir, ignore_errors=True)
+                self._data_dir = None
 
     def parse_telemetry(self, stdout):
         return _extract_usage(stdout)
