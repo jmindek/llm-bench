@@ -463,6 +463,17 @@ def _select_harnesses(arg):
     return [h.strip() for h in choice.split(",") if h.strip() in harnesses.ADAPTERS]
 
 
+def filter_cloud_only_harnesses(harness_names, models_map, cli_model=""):
+    """Drop cloud-only harnesses that have no explicit model assigned.
+
+    A harness with a --models entry or a global --model is considered explicit
+    and is allowed to run even if cloud-only. Returns (runnable, skipped) where
+    skipped is [(name, reason)].
+    """
+    explicit = {h for h in harness_names if models_map.get(h) or cli_model}
+    return harnesses.split_cloud_only(harness_names, explicit)
+
+
 def main(argv=None):
     args = parse_args(argv)
     if args.report:
@@ -480,6 +491,22 @@ def main(argv=None):
         print("No harnesses available.", file=sys.stderr)
         sys.exit(1)
 
+    models_map = parse_model_map(args.models)
+    runnable, skipped = filter_cloud_only_harnesses(harness_names, models_map, args.model)
+    for name, reason in skipped:
+        msg = f"[warn] skipping {name}: cloud-only harness"
+        if reason:
+            msg += f" ({reason})"
+        msg += f". Pass --models {name}=<cloud-model> to include it."
+        print(msg, file=sys.stderr)
+    if not runnable:
+        print(
+            "No runnable harnesses: all requested harnesses are cloud-only and none had an explicit model.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    harness_names = runnable
+
     tasks = load_tasks(args.suite)
     if args.task:
         tasks = [t for t in tasks if load_task(t).get("id") == args.task]
@@ -487,7 +514,6 @@ def main(argv=None):
         print(f"No tasks found under {TASKS_DIR}.", file=sys.stderr)
         sys.exit(1)
 
-    models_map = parse_model_map(args.models)
     results = []
     reference_model = None
     for hname in harness_names:

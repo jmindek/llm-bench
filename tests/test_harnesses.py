@@ -153,6 +153,40 @@ class TestModelExtraction:
         assert res.reported_model == "m1"
 
 
+class TestCloudOnly:
+    def test_load_cloud_only_from_file(self, tmp_path):
+        cfg = tmp_path / "harnesses.json"
+        cfg.write_text('{"cloud_only": {"agy": {"reason": "cloud only"}}}')
+        assert h.load_cloud_only(cfg) == {"agy": "cloud only"}
+
+    def test_load_cloud_only_missing_file(self, tmp_path):
+        assert h.load_cloud_only(tmp_path / "missing.json") == {}
+
+    def test_load_cloud_only_invalid_json(self, tmp_path):
+        cfg = tmp_path / "bad.json"
+        cfg.write_text("not json")
+        assert h.load_cloud_only(cfg) == {}
+
+    def test_split_skips_unpinned_cloud_only(self, tmp_path):
+        cfg = tmp_path / "harnesses.json"
+        cfg.write_text('{"cloud_only": {"agy": {"reason": "cloud only"}}}')
+        runnable, skipped = h.split_cloud_only(["omp", "agy", "pi"], explicit_models=set(), path=cfg)
+        assert runnable == ["omp", "pi"]
+        assert skipped == [("agy", "cloud only")]
+
+    def test_split_keeps_explicit_cloud_only(self, tmp_path):
+        cfg = tmp_path / "harnesses.json"
+        cfg.write_text('{"cloud_only": {"agy": {"reason": "cloud only"}}}')
+        runnable, skipped = h.split_cloud_only(["omp", "agy"], explicit_models={"agy"}, path=cfg)
+        assert runnable == ["omp", "agy"]
+        assert skipped == []
+
+    def test_repo_config_marks_agy(self):
+        cloud = h.load_cloud_only()
+        assert "agy" in cloud
+        assert "opencode" not in cloud and "pi" not in cloud and "omp" not in cloud
+
+
 class TestModelFormatting:
     def test_opencode_prefixes_bare_model(self):
         with patch("harnesses._opencode_default_provider", return_value="litellm"):

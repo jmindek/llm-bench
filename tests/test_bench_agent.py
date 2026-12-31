@@ -318,6 +318,40 @@ class TestModelInheritance:
         assert ba.resolve_harness_model("opencode", {}, "", None, A()) == ""
 
 
+class TestCloudOnlyFilter:
+    def test_skips_cloud_only_without_explicit_model(self, monkeypatch):
+        monkeypatch.setattr(
+            "harnesses.split_cloud_only",
+            lambda names, explicit, path=None: (
+                [n for n in names if n != "agy" or n in explicit],
+                [(n, "cloud only") for n in names if n == "agy" and n not in explicit],
+            ),
+        )
+        runnable, skipped = ba.filter_cloud_only_harnesses(["omp", "agy", "pi"], {}, "")
+        assert runnable == ["omp", "pi"]
+        assert skipped == [("agy", "cloud only")]
+
+    def test_keeps_cloud_only_with_explicit_model(self, monkeypatch):
+        monkeypatch.setattr(
+            "harnesses.split_cloud_only",
+            lambda names, explicit, path=None: (list(names), []),
+        )
+        runnable, skipped = ba.filter_cloud_only_harnesses(["omp", "agy"], {"agy": "claude-x"}, "")
+        assert runnable == ["omp", "agy"]
+        assert skipped == []
+
+    def test_global_cli_model_counts_as_explicit(self, monkeypatch):
+        seen = {}
+
+        def fake_split(names, explicit, path=None):
+            seen["explicit"] = explicit
+            return list(names), []
+
+        monkeypatch.setattr("harnesses.split_cloud_only", fake_split)
+        ba.filter_cloud_only_harnesses(["omp", "agy"], {}, "some-model")
+        assert seen["explicit"] == {"omp", "agy"}
+
+
 class TestParseArgs:
     def test_defaults(self):
         args = ba.parse_args([])

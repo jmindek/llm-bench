@@ -269,6 +269,51 @@ def get_adapter(name):
     return cls() if cls else None
 
 
+CLOUD_ONLY_CONFIG = Path(__file__).resolve().parent.parent / "harnesses.json"
+
+
+def load_cloud_only(path=CLOUD_ONLY_CONFIG):
+    """Return {harness_name: reason} for harnesses marked cloud-only in the config.
+
+    The config file (harnesses.json) looks like:
+        {"cloud_only": {"agy": {"reason": "..."}}}
+    Missing/invalid config yields {} (no harnesses treated as cloud-only).
+    """
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    entries = data.get("cloud_only", {}) if isinstance(data, dict) else {}
+    out = {}
+    if isinstance(entries, dict):
+        for name, meta in entries.items():
+            out[name] = meta.get("reason", "") if isinstance(meta, dict) else str(meta or "")
+    elif isinstance(entries, list):
+        for name in entries:
+            out[name] = ""
+    return out
+
+
+def split_cloud_only(requested, explicit_models=(), path=CLOUD_ONLY_CONFIG):
+    """Split requested harness names into (runnable, skipped).
+
+    A harness marked cloud-only can only run cloud models, so it cannot inherit
+    a local model from the first harness. It is skipped unless it has an
+    explicit model assigned (name in explicit_models).
+
+    Returns (runnable_names, skipped) where skipped is [(name, reason)].
+    """
+    cloud_only = load_cloud_only(path)
+    explicit = set(explicit_models)
+    runnable, skipped = [], []
+    for name in requested:
+        if name in cloud_only and name not in explicit:
+            skipped.append((name, cloud_only[name]))
+        else:
+            runnable.append(name)
+    return runnable, skipped
+
+
 def _extract_usage(stdout):
     """Defensively pull token usage from a harness JSON/JSONL stdout.
 

@@ -1,0 +1,7 @@
+{
+  "cloud_only": {
+    "agy": {
+      "reason": "Antigravity only exposes cloud models (Gemini/Claude); it cannot run local providers"
+    }
+  }
+}
