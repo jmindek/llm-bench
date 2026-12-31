@@ -153,6 +153,36 @@ class TestModelExtraction:
         assert res.reported_model == "m1"
 
 
+class TestModelFormatting:
+    def test_opencode_prefixes_bare_model(self):
+        with patch("harnesses._opencode_default_provider", return_value="litellm"):
+            assert h.OpenCodeAdapter().format_model("swift-qwen4-35b-a3b") == "litellm/swift-qwen4-35b-a3b"
+
+    def test_opencode_keeps_prefixed_model(self):
+        with patch("harnesses._opencode_default_provider", return_value="litellm"):
+            assert h.OpenCodeAdapter().format_model("litellm/m1") == "litellm/m1"
+
+    def test_opencode_empty_model(self):
+        assert h.OpenCodeAdapter().format_model("") == ""
+
+    def test_other_adapters_unchanged(self):
+        for cls in (h.PiAdapter, h.OmpAdapter, h.AgyAdapter):
+            assert cls().format_model("m1") == "m1"
+
+    def test_opencode_default_provider_reads_config(self, tmp_path, monkeypatch):
+        cfg = tmp_path / ".config" / "opencode" / "opencode.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text('{"model": "myprov/default-model"}')
+        monkeypatch.setattr(h.Path, "home", classmethod(lambda cls: tmp_path))
+        monkeypatch.chdir(tmp_path)
+        assert h._opencode_default_provider() == "myprov"
+
+    def test_opencode_default_provider_fallback(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(h.Path, "home", classmethod(lambda cls: tmp_path))
+        monkeypatch.chdir(tmp_path)
+        assert h._opencode_default_provider() == "litellm"
+
+
 class TestRun:
     def test_run_success(self):
         proc = MagicMock(returncode=0, stdout='{"input_tokens": 3}', stderr="")

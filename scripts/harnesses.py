@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 @dataclass
@@ -65,6 +66,10 @@ class HarnessAdapter:
     def parse_model(self, stdout):
         """Model id the harness reports it used, or None if it reports none."""
         return None
+
+    def format_model(self, model):
+        """Adapt a reference model id to this harness's CLI format. Default: unchanged."""
+        return model
 
     def run(self, model, provider, prompt, workdir, timeout):
         cmd = self.build_command(model, provider, prompt, timeout, workdir)
@@ -131,6 +136,30 @@ class OpenCodeAdapter(HarnessAdapter):
 
     def parse_telemetry(self, stdout):
         return _extract_usage(stdout)
+
+    def format_model(self, model):
+        # opencode requires "provider/model"; prefix a bare reference model with
+        # the provider of opencode's configured default model.
+        if not model or "/" in model:
+            return model
+        return f"{_opencode_default_provider()}/{model}"
+
+
+def _opencode_default_provider():
+    """Provider prefix of opencode's configured default model (fallback 'litellm')."""
+    for p in (
+        Path.home() / ".config/opencode/opencode.json",
+        Path.cwd() / "opencode.jsonc",
+        Path.cwd() / "opencode.json",
+    ):
+        try:
+            data = json.loads(p.read_text())
+        except (OSError, ValueError):
+            continue
+        model = data.get("model") if isinstance(data, dict) else None
+        if isinstance(model, str) and "/" in model:
+            return model.split("/", 1)[0]
+    return "litellm"
 
 
 class AgyAdapter(HarnessAdapter):

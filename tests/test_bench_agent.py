@@ -288,6 +288,36 @@ class TestModelCheck:
         assert "skipping model check" in capsys.readouterr().err
 
 
+class TestModelInheritance:
+    def test_explicit_models_map_wins(self):
+        class A:
+            def format_model(self, m):
+                return f"x/{m}"
+
+        assert ba.resolve_harness_model("pi", {"pi": "cli-model"}, "", "ref-model", A()) == "cli-model"
+
+    def test_cli_model_wins(self):
+        class A:
+            def format_model(self, m):
+                return f"x/{m}"
+
+        assert ba.resolve_harness_model("pi", {}, "global-model", "ref-model", A()) == "global-model"
+
+    def test_inherits_reference_model(self):
+        class A:
+            def format_model(self, m):
+                return f"x/{m}"
+
+        assert ba.resolve_harness_model("opencode", {}, "", "ref-model", A()) == "x/ref-model"
+
+    def test_no_reference_uses_default(self):
+        class A:
+            def format_model(self, m):
+                return f"x/{m}"
+
+        assert ba.resolve_harness_model("opencode", {}, "", None, A()) == ""
+
+
 class TestParseArgs:
     def test_defaults(self):
         args = ba.parse_args([])

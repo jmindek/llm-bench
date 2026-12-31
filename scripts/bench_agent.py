@@ -180,6 +180,19 @@ def _first_reported_model(results):
     return None
 
 
+def resolve_harness_model(hname, models_map, cli_model, reference_model, adapter):
+    """Model to pin for one harness.
+
+    Priority: explicit --models entry, then --model. If neither is given,
+    inherit the first reporting harness's model (formatted for this harness).
+    Returns "" to let the harness use its own configured default.
+    """
+    model = models_map.get(hname, cli_model)
+    if not model and reference_model:
+        model = adapter.format_model(reference_model)
+    return model
+
+
 def _run_harness_tasks(adapter, tasks, provider, model, timeout):
     """Run all tasks for one harness with the given model pin."""
     out = []
@@ -479,7 +492,7 @@ def main(argv=None):
     reference_model = None
     for hname in harness_names:
         adapter = harnesses.get_adapter(hname)
-        model = models_map.get(hname, args.model)
+        model = resolve_harness_model(hname, models_map, args.model, reference_model, adapter)
         harness_results, reference_model = run_harness_with_model_check(
             hname, adapter, tasks, args.provider, model, args.timeout, reference_model
         )
