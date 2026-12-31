@@ -264,6 +264,28 @@ class TestCsvWriting:
         assert ba._max_run_id(rows) == 4
         assert ba._max_bench_number(rows) == 8
 
+    def test_write_migrates_old_schema(self):
+        out = tempfile.mktemp(suffix=".csv")
+        try:
+            with open(out, "w", newline="") as f:
+                f.write("run_id,bench_id,harness,task_id,model,pass\n")
+                f.write("1,bench-001,opencode,t1,litellm/x,True\n")
+            ba.write_csv_rows([{"harness": "pi", "task_id": "t2", "model": "x", "pass": True}], out)
+            with open(out, newline="") as f:
+                reader = csv.DictReader(f)
+                rows = list(reader)
+            assert set(ba.CSV_COLUMNS).issubset(set(reader.fieldnames))
+            assert len(rows) == 2
+            assert rows[0]["bench_id"] == "bench-001"
+            assert rows[0]["model"] == "litellm/x"
+            assert rows[1]["bench_id"] == "bench-002"
+            assert rows[1]["harness"] == "pi"
+            assert rows[1]["tampered"] == ""
+        finally:
+            import os
+
+            os.remove(out)
+
 
 class TestHelpers:
     def test_detect_device(self):

@@ -486,32 +486,52 @@ def _max_bench_number(rows):
 
 
 def write_csv_rows(rows, csv_path=DEFAULT_OUT):
-    """Append agent-bench rows; one call = one run (shared run_id, unique bench_id)."""
+    """Append agent-bench rows; one call = one run (shared run_id, unique bench_id).
+
+    If the existing CSV header lacks columns (older schema), the file is
+    rewritten with the unified header before appending so columns stay aligned.
+    """
     path = os.path.expanduser(csv_path)
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, exist_ok=True)
 
     existing_rows = []
+    existing_fields = []
     if os.path.exists(path):
         with open(path, newline="") as f:
-            existing_rows = list(csv.DictReader(f))
+            reader = csv.DictReader(f)
+            existing_fields = list(reader.fieldnames or [])
+            existing_rows = list(reader)
 
     run_id = _max_run_id(existing_rows) + 1
     max_bench = _max_bench_number(existing_rows)
     now = dt.datetime.now(dt.UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-    with open(path, "a", newline="") as f:
-        fieldnames = list(dict.fromkeys(list(CSV_COLUMNS) + (list(existing_rows[0].keys()) if existing_rows else [])))
-        w = csv.DictWriter(f, fieldnames=fieldnames)
-        if not existing_rows:
+    fieldnames = list(dict.fromkeys(list(CSV_COLUMNS) + existing_fields))
+
+    new_rows = []
+    for i, row in enumerate(rows):
+        out = {k: row.get(k, "") for k in fieldnames}
+        out["run_id"] = run_id
+        out["bench_id"] = f"bench-{max_bench + i + 1:03d}"
+        out.setdefault("end_time", now)
+        new_rows.append(out)
+
+    if existing_fields and existing_fields != fieldnames:
+        # Migrate existing rows to the unified header, then write everything.
+        with open(path, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=fieldnames)
             w.writeheader()
-        for i, row in enumerate(rows):
-            out = {k: row.get(k, "") for k in fieldnames}
-            out["run_id"] = run_id
-            out["bench_id"] = f"bench-{max_bench + i + 1:03d}"
-            out.setdefault("end_time", now)
-            w.writerow(out)
+            for r in existing_rows:
+                w.writerow({k: r.get(k, "") for k in fieldnames})
+            w.writerows(new_rows)
+    else:
+        with open(path, "a", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=fieldnames)
+            if not existing_fields:
+                w.writeheader()
+            w.writerows(new_rows)
 
 
 def _sum_int_col(rows, col):
