@@ -401,6 +401,36 @@ class TestRunOnce:
         # Grading uses the pre-run snapshot of hidden tests, so the buggy repo fails.
         assert result["pass"] is False
 
+    def test_run_once_falls_back_to_adapter_default_model(self):
+        import harnesses as h
+
+        class FakeAdapter(h.HarnessAdapter):
+            name = "fake"
+
+            def build_command(self, model, provider, prompt, timeout, workdir):
+                return ["true"]
+
+            def default_model(self):
+                return "configured-model"
+
+        task = _starter_task()
+        result = ba.run_once(FakeAdapter(), task, "p", "", 30)
+        assert result["model"] == "configured-model"
+        assert result["model_reported"] == ""
+
+    def test_run_once_model_unknown_fallback(self):
+        import harnesses as h
+
+        class FakeAdapter(h.HarnessAdapter):
+            name = "fake"
+
+            def build_command(self, model, provider, prompt, timeout, workdir):
+                return ["true"]
+
+        task = _starter_task()
+        result = ba.run_once(FakeAdapter(), task, "p", "", 30)
+        assert result["model"] == "unknown"
+
     def test_run_once_uses_reported_model_when_unpinned(self):
         import harnesses as h
 
@@ -495,6 +525,10 @@ class TestModelMap:
     def test_parse_model_map_empty(self):
         assert ba.parse_model_map("") == {}
         assert ba.parse_model_map(None) == {}
+
+    def test_parse_provider_map(self):
+        p = ba.parse_model_map("pi=litellm (local),llx=litellm")
+        assert p == {"pi": "litellm (local)", "llx": "litellm"}
 
 
 class TestModelCheck:
@@ -620,6 +654,10 @@ class TestParseArgs:
     def test_repeat_arg(self):
         args = ba.parse_args(["--repeat", "3"])
         assert args.repeat == 3
+
+    def test_providers_arg(self):
+        args = ba.parse_args(["--providers", "pi=litellm (local)"])
+        assert args.providers == "pi=litellm (local)"
 
 
 class _patched_tasks_dir:

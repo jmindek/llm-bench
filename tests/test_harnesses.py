@@ -353,6 +353,25 @@ class TestModelFormatting:
         monkeypatch.chdir(tmp_path)
         assert h._opencode_default_provider() == "litellm"
 
+    def test_opencode_default_model_reads_config(self, tmp_path, monkeypatch):
+        cfg = tmp_path / ".config" / "opencode" / "opencode.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text('{"model": "myprov/default-model"}')
+        monkeypatch.setattr(h.Path, "home", classmethod(lambda cls: tmp_path))
+        monkeypatch.chdir(tmp_path)
+        assert h._opencode_default_model() == "myprov/default-model"
+        assert h.OpenCodeAdapter().default_model() == "myprov/default-model"
+
+    def test_opencode_default_model_fallback_none(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(h.Path, "home", classmethod(lambda cls: tmp_path))
+        monkeypatch.chdir(tmp_path)
+        assert h._opencode_default_model() is None
+        assert h.OpenCodeAdapter().default_model() is None
+
+    def test_other_adapters_default_model_none(self):
+        for cls in (h.PiAdapter, h.OmpAdapter, h.AgyAdapter, h.AiderAdapter, h.LlxAdapter):
+            assert cls().default_model() is None
+
 
 class TestRun:
     def test_run_success(self):

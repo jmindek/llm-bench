@@ -78,6 +78,10 @@ class HarnessAdapter:
         """Adapt a reference model id to this harness's CLI format. Default: unchanged."""
         return model
 
+    def default_model(self):
+        """Model the harness would use with no --model, if known from its own config."""
+        return None
+
     def extra_env(self, workdir):
         """Extra environment variables for this harness. Override per harness."""
         return {}
@@ -173,21 +177,35 @@ class OpenCodeAdapter(HarnessAdapter):
             return model
         return f"{_opencode_default_provider()}/{model}"
 
+    def default_model(self):
+        return _opencode_default_model()
 
-def _opencode_default_provider():
-    """Provider prefix of opencode's configured default model (fallback 'litellm')."""
-    for p in (
-        Path.home() / ".config/opencode/opencode.json",
-        Path.cwd() / "opencode.jsonc",
-        Path.cwd() / "opencode.json",
-    ):
+
+def _opencode_default_model():
+    """opencode's configured default model (e.g. 'litellm/Qwen3.8-27B-Turbo-1M'), or None."""
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    candidates = []
+    if xdg:
+        candidates.append(Path(xdg) / "opencode" / "opencode.json")
+    candidates.append(Path.home() / ".config/opencode/opencode.json")
+    candidates.append(Path.cwd() / "opencode.jsonc")
+    candidates.append(Path.cwd() / "opencode.json")
+    for p in candidates:
         try:
             data = json.loads(p.read_text())
         except (OSError, ValueError):
             continue
         model = data.get("model") if isinstance(data, dict) else None
-        if isinstance(model, str) and "/" in model:
-            return model.split("/", 1)[0]
+        if isinstance(model, str) and model:
+            return model
+    return None
+
+
+def _opencode_default_provider():
+    """Provider prefix of opencode's configured default model (fallback 'litellm')."""
+    model = _opencode_default_model()
+    if model and "/" in model:
+        return model.split("/", 1)[0]
     return "litellm"
 
 

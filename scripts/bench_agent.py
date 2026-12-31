@@ -428,6 +428,11 @@ def run_once(adapter, task, provider, model, timeout):
     telemetry = result.telemetry
     reported_model = getattr(result, "reported_model", "")
 
+    # Effective model: command-line model, else what the harness reported using,
+    # else the harness's own configured default, else a placeholder so no row is blank.
+    adapter_default = adapter.default_model() if hasattr(adapter, "default_model") else None
+    effective_model = model or reported_model or adapter_default or "unknown"
+
     if tests_snapshot is not None:
         shutil.rmtree(tests_snapshot.parent, ignore_errors=True)
     shutil.rmtree(workdir, ignore_errors=True)
@@ -437,9 +442,7 @@ def run_once(adapter, task, provider, model, timeout):
         "suite": task.get("suite", ""),
         "task_id": task.get("id", ""),
         "provider": provider,
-        # When no model was pinned on the command line, surface the model the
-        # harness reported using (message_end.message.model).
-        "model": model or reported_model,
+        "model": effective_model,
         "model_reported": reported_model,
         "device": _detect_device(),
         "grade_pass": grade_passed,
@@ -613,6 +616,11 @@ def parse_args(argv=None):
         help="Per-harness model pinning as harness=model pairs (e.g. opencode=litellm/swift-qwen4-35b-a3b). "
         "Harnesses without an entry fall back to --model, then their configured default.",
     )
+    p.add_argument(
+        "--providers",
+        help="Per-harness provider pinning as harness=provider pairs (e.g. pi=litellm (local)). "
+        "Harnesses without an entry fall back to --provider.",
+    )
     p.add_argument("--suite", help="Only this suite (short/long); default all")
     p.add_argument("--task", help="Only this task id")
     p.add_argument("--provider", default="", help="Provider pin passed to the harness")
@@ -668,6 +676,7 @@ def main(argv=None):
         sys.exit(1)
 
     models_map = parse_model_map(args.models)
+    providers_map = parse_model_map(args.providers)
     runnable, skipped = filter_cloud_only_harnesses(harness_names)
     for name, reason in skipped:
         msg = f"[warn] skipping {name}: cloud-only harness"
@@ -691,8 +700,9 @@ def main(argv=None):
     for hname in harness_names:
         adapter = harnesses.get_adapter(hname)
         model = resolve_harness_model(hname, models_map, args.model, reference_model, adapter)
+        provider = providers_map.get(hname, args.provider)
         harness_results, reference_model = run_harness_with_model_check(
-            hname, adapter, tasks, args.provider, model, args.timeout, reference_model, repeat=args.repeat
+            hname, adapter, tasks, provider, model, args.timeout, reference_model, repeat=args.repeat
         )
         results.extend(harness_results)
 
