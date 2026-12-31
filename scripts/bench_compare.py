@@ -65,6 +65,33 @@ CONFIG_SUFFIXES = (".json", ".jsonc", ".yaml", ".yml", ".toml")
 
 URL_KEYS = ("url", "baseURL", "base_url", "endpoint")
 
+# Provider entries to ignore during discovery / summary (e.g. LiteLLM, which is a
+# proxy/router rather than a local inference provider). Config: providers.json
+# {"exclude": ["litellm", "127.0.0.1:4000"]} -- case-insensitive substring
+# matching against provider name + url.
+PROVIDERS_CONFIG = Path(__file__).resolve().parent.parent / "providers.json"
+
+
+def load_excluded_providers(path=PROVIDERS_CONFIG):
+    """Return lowercase exclusion patterns from providers.json (or [])."""
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return []
+    entries = data.get("exclude", []) if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        return []
+    return [str(e).strip().lower() for e in entries if str(e).strip()]
+
+
+def is_excluded_provider(provider, patterns=None):
+    """True if provider's name or url matches an exclusion pattern."""
+    if patterns is None:
+        patterns = load_excluded_providers()
+    haystack = f"{provider.get('name', '')} {provider.get('url', '')}".lower()
+    return any(pat in haystack for pat in patterns)
+
+
 CSV_COLUMNS = [
     "run_id",
     "bench_id",
@@ -260,7 +287,8 @@ def discover_providers(ask_permission=True, no_scan=False):
         except PermissionError:
             pass
 
-    return providers
+    patterns = load_excluded_providers()
+    return [p for p in providers if not is_excluded_provider(p, patterns)]
 
 
 def _iter_config_files(root, max_depth=MAX_SCAN_DEPTH):

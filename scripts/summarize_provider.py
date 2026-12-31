@@ -24,15 +24,21 @@ Defaults: x=0.4 (TTFT), y=0.3 (decode TPS), z=0.15 (prefill 16k),
 w=0.15 (prefill 32k).
 
 "losers" lists the providers ranked below the runner-up (semicolon-separated).
+
+Providers matching providers.json's "exclude" list (e.g. litellm, which is a
+proxy rather than an inference provider) are dropped from the summary.
 """
 
 import argparse
 import csv
+import json
 import os
+import sys
 from pathlib import Path
 
 DEFAULT_IN = Path(__file__).resolve().parent.parent / "model-provider-benchmarks.csv"
 DEFAULT_OUT = Path(__file__).resolve().parent.parent / "model-provider-benchmark-summary.csv"
+DEFAULT_PROVIDERS_CONFIG = Path(__file__).resolve().parent.parent / "providers.json"
 
 SUMMARY_COLUMNS = [
     "run_id",
@@ -43,6 +49,26 @@ SUMMARY_COLUMNS = [
     "runner_up_mp_value",
     "losers",
 ]
+
+
+def load_excluded_providers(path=DEFAULT_PROVIDERS_CONFIG):
+    """Return lowercase exclusion patterns from providers.json (or []).
+
+    Same config as bench_compare.py: {"exclude": ["litellm"]}.
+    """
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return []
+    entries = data.get("exclude", []) if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        return []
+    return [str(e).strip().lower() for e in entries if str(e).strip()]
+
+
+def _provider_excluded(row, excluded):
+    provider = str(row.get("provider", "")).lower()
+    return any(pat in provider for pat in excluded)
 
 
 def _to_float(value, default=0.0):
@@ -128,8 +154,17 @@ def score_run(rows, ttft_weight=0.4, decode_weight=0.3, pp16k_weight=0.15, pp32k
     return scores
 
 
-def summarize_rows(rows, ttft_weight=0.4, decode_weight=0.3, pp16k_weight=0.15, pp32k_weight=0.15):
-    """Return summary dicts, one per run_id, sorted by run_id."""
+def summarize_rows(rows, ttft_weight=0.4, decode_weight=0.3, pp16k_weight=0.15, pp32k_weight=0.15, excluded=None):
+    """Return summary dicts, one per run_id, sorted by run_id.
+
+    `excluded` defaults to providers.json's "exclude" list; rows whose provider
+    matches an exclusion pattern are dropped and runs with no rows left are
+    omitted.
+    """
+    if excluded is None:
+        excluded = load_excluded_providers()
+    excluded = [str(e).strip().lower() for e in (excluded or []) if str(e).strip()]
+
     by_run = {}
     for r in rows:
         by_run.setdefault(str(r.get("run_id", "")), []).append(r)
@@ -139,7 +174,13 @@ def summarize_rows(rows, ttft_weight=0.4, decode_weight=0.3, pp16k_weight=0.15, 
 
     summary = []
     for run_id in sorted(by_run, key=run_sort_key):
-        run_rows = by_run[run_id]
+        all_rows = by_run[run_id]
+        dropped = sorted({r.get("provider", "") for r in all_rows if _provider_excluded(r, excluded)})
+        if dropped:
+            print(f"[warn] run {run_id}: excluding provider(s) {', '.join(dropped)}", file=sys.stderr)
+        run_rows = [r for r in all_rows if not _provider_excluded(r, excluded)]
+        if not run_rows:
+            continue
         mp = score_run(
             run_rows,
             ttft_weight=ttft_weight,
@@ -202,6 +243,11 @@ def parse_args(argv=None):
     p.add_argument("--decode-weight", type=float, default=0.3, help="Weight y for avg_gen_tps (default 0.3)")
     p.add_argument("--pp16k-weight", type=float, default=0.15, help="Weight z for pp_tokps_16k (default 0.15)")
     p.add_argument("--pp32k-weight", type=float, default=0.15, help="Weight w for pp_tokps_32k (default 0.15)")
+    p.add_argument(
+        "--exclude",
+        default=None,
+        help="Comma-separated provider name substrings to exclude (default: providers.json exclude list)",
+    )
     return p.parse_args(argv)
 
 
@@ -212,12 +258,16 @@ def main(argv=None):
     if not rows:
         print("No input rows.")
         return
+    excluded = None
+    if args.exclude is not None:
+        excluded = [e.strip() for e in args.exclude.split(",") if e.strip()]
     summary = summarize_rows(
         rows,
         ttft_weight=args.ttft_weight,
         decode_weight=args.decode_weight,
         pp16k_weight=args.pp16k_weight,
         pp32k_weight=args.pp32k_weight,
+        excluded=excluded,
     )
     write_summary(summary, args.out)
     print_summary(summary)

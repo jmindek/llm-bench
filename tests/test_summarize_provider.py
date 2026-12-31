@@ -135,6 +135,37 @@ class TestSummarizeRows:
         summary = sp.summarize_rows(rows)
         assert summary[0]["model_name"] == "model-a;model-b"
 
+    def test_excluded_provider_skipped(self):
+        rows = [
+            _row("litellm", ttft="0.01"),
+            _row("omlx", ttft="0.2"),
+            _row("llama.cpp", ttft="0.3"),
+        ]
+        summary = sp.summarize_rows(rows, excluded=["litellm"])
+        s = summary[0]
+        assert s["top_provider"] == "omlx"
+        assert s["runner_up"] == "llama.cpp"
+        assert s["losers"] == ""
+        assert "litellm" not in s["_scores"]
+
+    def test_run_only_excluded_is_omitted(self):
+        rows = [_row("litellm", ttft="0.01")]
+        assert sp.summarize_rows(rows, excluded=["litellm"]) == []
+
+    def test_custom_excluded_list(self):
+        rows = [
+            _row("a", ttft="0.1"),
+            _row("b", ttft="0.2"),
+        ]
+        summary = sp.summarize_rows(rows, excluded=["a"])
+        assert summary[0]["top_provider"] == "b"
+
+    def test_load_excluded_providers(self, tmp_path):
+        cfg = tmp_path / "providers.json"
+        cfg.write_text('{"exclude": ["LiteLLM"]}')
+        assert sp.load_excluded_providers(cfg) == ["litellm"]
+        assert sp.load_excluded_providers(tmp_path / "missing.json") == []
+
 
 class TestWriteSummary:
     def test_default_output_name(self):
