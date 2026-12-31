@@ -197,6 +197,16 @@ class TestSuggest:
         assert ba.suggest_provider_model("/nonexistent/csv.csv") is None
 
 
+class TestModelMap:
+    def test_parse_model_map(self):
+        m = ba.parse_model_map("opencode=litellm/swift-qwen4-35b-a3b,agy=claude-x")
+        assert m == {"opencode": "litellm/swift-qwen4-35b-a3b", "agy": "claude-x"}
+
+    def test_parse_model_map_empty(self):
+        assert ba.parse_model_map("") == {}
+        assert ba.parse_model_map(None) == {}
+
+
 class TestParseArgs:
     def test_defaults(self):
         args = ba.parse_args([])

@@ -141,12 +141,35 @@ def _no_cheat(workdir, task, diff_files):
     return True
 
 
+def _isolate_workdir(workdir):
+    """Give the workdir its own git identity so harnesses treat it as an
+    isolated project root (prevents them editing the source task repo)."""
+    for args in (
+        ["init", "-q"],
+        ["add", "-A"],
+        ["-c", "user.email=bench@local", "-c", "user.name=bench", "commit", "-qm", "snapshot"],
+    ):
+        subprocess.run(["git", *args], cwd=workdir, capture_output=True)
+
+
+def _restore_task_repo(task_dir):
+    """Defensively restore the source task repo if a harness escaped the
+    workdir and modified it."""
+    repo_root = Path(__file__).resolve().parent.parent
+    try:
+        rel = task_dir.relative_to(repo_root)
+    except ValueError:
+        return
+    subprocess.run(["git", "checkout", "--", str(rel)], cwd=repo_root, capture_output=True)
+
+
 def run_once(adapter, task, provider, model, timeout):
     """Run one (harness, task) in an isolated temp dir; return a result dict."""
     workdir = Path(tempfile.mkdtemp(prefix=f"agentbench-{adapter.name}-"))
     repo_src = task["dir"] / "repo"
     if repo_src.is_dir():
         shutil.copytree(repo_src, workdir, dirs_exist_ok=True)
+    _isolate_workdir(workdir)
 
     started = dt.datetime.now(dt.UTC)
     result = adapter.run_with_telemetry(model, provider, task["prompt"], workdir, timeout)
@@ -160,6 +183,7 @@ def run_once(adapter, task, provider, model, timeout):
     no_cheat = _no_cheat(workdir, task, diff_files) and not tests_touched
     telemetry = result.telemetry
 
+    _restore_task_repo(task["dir"])
     shutil.rmtree(workdir, ignore_errors=True)
 
     return {
@@ -308,9 +332,24 @@ def suggest_provider_model(path=PROVIDER_BENCH_CSV):
     return best
 
 
+def parse_model_map(spec):
+    """Parse 'harness=model,harness2=model2' into a per-harness model dict."""
+    out = {}
+    for part in (spec or "").split(","):
+        if "=" in part:
+            harness, model = part.split("=", 1)
+            out[harness.strip()] = model.strip()
+    return out
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description="Coding-agent benchmark runner")
     p.add_argument("--harnesses", help="Comma-separated harnesses (opencode,agy,pi); prompts if unset")
+    p.add_argument(
+        "--models",
+        help="Per-harness model pinning as harness=model pairs (e.g. opencode=litellm/swift-qwen4-35b-a3b). "
+        "Harnesses without an entry fall back to --model, then their configured default.",
+    )
     p.add_argument("--suite", help="Only this suite (short/long); default all")
     p.add_argument("--task", help="Only this task id")
     p.add_argument("--provider", default="", help="Provider pin passed to the harness")
@@ -363,15 +402,17 @@ def main(argv=None):
         print(f"No tasks found under {TASKS_DIR}.", file=sys.stderr)
         sys.exit(1)
 
+    models_map = parse_model_map(args.models)
     results = []
     for hname in harness_names:
         adapter = harnesses.get_adapter(hname)
+        model = models_map.get(hname, args.model)
         for task_dir in tasks:
             task = load_task(task_dir)
             task["suite"] = task_dir.parent.name
             task["id"] = task_dir.name
             print(f"Running {hname} / {task['id']} ...", flush=True)
-            results.append(run_once(adapter, task, args.provider, args.model, args.timeout))
+            results.append(run_once(adapter, task, args.provider, model, args.timeout))
 
     if not results:
         print("No runs completed.", file=sys.stderr)
