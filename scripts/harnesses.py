@@ -311,13 +311,32 @@ class AiderAdapter(HarnessAdapter):
         return model.split("/", 1)[1] if model.startswith("openai/") else model
 
     def parse_telemetry(self, stdout):
+        # aider prints: "Tokens: <sent> sent[, <n> cache write][, <n> cache hit], <received> received."
+        # Counts are abbreviated by aider's format_tokens (e.g. 1.2k, 12k), and the
+        # cache segments only appear when aider's usage object exposes them.
         usage = {"input_tokens": 0, "output_tokens": 0, "cache_read": 0, "reasoning_tokens": 0}
         found = False
-        for m in re.finditer(r"Tokens:\s+(\d+)\s+sent,\s+(\d+)\s+received", stdout):
+        for line in stdout.splitlines():
+            m = re.search(r"Tokens:\s+([\d.]+[km]?)\s+sent", line)
+            if not m:
+                continue
             found = True
-            usage["input_tokens"] += int(m.group(1))
-            usage["output_tokens"] += int(m.group(2))
+            usage["input_tokens"] += _parse_count(m.group(1))
+            for label, key in (("received", "output_tokens"), ("cache hit", "cache_read")):
+                mm = re.search(rf",\s*([\d.]+[km]?)\s+{label}", line)
+                if mm:
+                    usage[key] += _parse_count(mm.group(1))
         return usage if found else {}
+
+
+def _parse_count(text):
+    """Parse aider's format_tokens output: '738', '1.2k', '12k', '1.5m'."""
+    text = text.strip().lower()
+    if text.endswith("k"):
+        return int(float(text[:-1]) * 1000)
+    if text.endswith("m"):
+        return int(float(text[:-1]) * 1_000_000)
+    return int(float(text))
 
 
 def _workdir_files(workdir):

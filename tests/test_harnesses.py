@@ -198,6 +198,25 @@ class TestAiderOutput:
         assert u["input_tokens"] == 667
         assert u["output_tokens"] == 109
 
+    def test_parse_telemetry_cache_hit(self):
+        out = "Tokens: 1.2k sent, 300 cache hit, 45 received.\n"
+        u = h.AiderAdapter().parse_telemetry(out)
+        assert u["input_tokens"] == 1200
+        assert u["cache_read"] == 300
+        assert u["output_tokens"] == 45
+
+    def test_parse_telemetry_k_format(self):
+        out = "Tokens: 12k sent, 2.5k received.\n"
+        u = h.AiderAdapter().parse_telemetry(out)
+        assert u["input_tokens"] == 12000
+        assert u["output_tokens"] == 2500
+
+    def test_parse_count(self):
+        assert h._parse_count("738") == 738
+        assert h._parse_count("1.2k") == 1200
+        assert h._parse_count("12k") == 12000
+        assert h._parse_count("1.5m") == 1500000
+
     def test_parse_telemetry_none(self):
         assert h.AiderAdapter().parse_telemetry("no token line") == {}
 
