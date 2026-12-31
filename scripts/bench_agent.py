@@ -40,7 +40,6 @@ import fnmatch
 import hashlib
 import json
 import os
-import platform
 import shutil
 import subprocess
 import sys
@@ -48,6 +47,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import common
 import harnesses
 
 TASKS_DIR = Path(__file__).resolve().parent.parent / "tasks"
@@ -138,8 +138,7 @@ def load_task(task_dir):
 
 def _detect_device():
     try:
-        brand = platform.processor() or platform.machine()
-        return f"{platform.system()} {brand}".strip()
+        return common.detect_device()
     except OSError:
         return "unknown"
 

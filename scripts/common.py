@@ -2,6 +2,8 @@
 
 import json
 import os
+import platform
+import subprocess
 import time
 
 import requests
@@ -144,3 +146,16 @@ def random_prompt():
     choices = [p for p in PROMPTS if p != _last_prompt]
     _last_prompt = __import__("random").choice(choices)
     return _last_prompt
+
+
+def detect_device():
+    """Detect the current device name (e.g. 'Mac Apple M4 Max' on macOS)."""
+    try:
+        if platform.system() == "Darwin":
+            r = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True)
+            cpu = r.stdout.strip()
+            if cpu:
+                return f"Mac {cpu}"
+    except Exception:
+        pass
+    return f"{platform.system()} {platform.machine()}"

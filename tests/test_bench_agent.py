@@ -269,6 +269,23 @@ class TestHelpers:
     def test_detect_device(self):
         assert ba._detect_device()
 
+    def test_detect_device_matches_bench_compare(self):
+        import bench_compare as bc
+
+        assert ba._detect_device() == bc._detect_device()
+
+    def test_detect_device_darwin_uses_brand(self, monkeypatch):
+        from types import SimpleNamespace
+
+        monkeypatch.setattr("common.platform.system", lambda: "Darwin")
+        monkeypatch.setattr("common.subprocess.run", lambda *a, **k: SimpleNamespace(stdout="Apple M4 Max\n"))
+        assert ba._detect_device() == "Mac Apple M4 Max"
+
+    def test_detect_device_fallback(self, monkeypatch):
+        monkeypatch.setattr("common.platform.system", lambda: "Linux")
+        monkeypatch.setattr("common.platform.machine", lambda: "x86_64")
+        assert ba._detect_device() == "Linux x86_64"
+
     def test_diff_snapshot_empty_dir(self):
         wd = Path(tempfile.mkdtemp())
         try:
