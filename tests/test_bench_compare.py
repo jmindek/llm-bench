@@ -173,6 +173,89 @@ class TestDiscoverProviders:
         assert providers[0]["name"] == "optiq"
         mock_scan.assert_called_once()
 
+    def test_discover_providers_excludes_litellm(self):
+        """litellm (proxy) is excluded from discovery via providers.json."""
+        scanned = [
+            {
+                "name": "litellm",
+                "url": "http://127.0.0.1:4000/v1/chat/completions",
+                "models": ["m"],
+                "discovered": False,
+            },
+            {"name": "omlx", "url": "http://localhost:8000/v1/chat/completions", "models": ["m2"], "discovered": False},
+        ]
+        with (
+            patch("bench_compare.probe_endpoint", return_value=None),
+            patch("bench_compare.ask_scan_permission", return_value=True),
+            patch("bench_compare.scan_home_dirs", return_value=scanned),
+            patch("bench_compare.load_excluded_providers", return_value=["litellm"]),
+        ):
+            providers = bc.discover_providers(ask_permission=True)
+        assert [p["name"] for p in providers] == ["omlx"]
+
+    def test_discover_providers_filters_non_local(self):
+        scanned = [
+            {
+                "name": "remote",
+                "url": "https://api.openai.com/v1/chat/completions",
+                "models": ["m"],
+                "discovered": False,
+            },
+            {
+                "name": "local",
+                "url": "http://localhost:8000/v1/chat/completions",
+                "models": ["m2"],
+                "discovered": False,
+            },
+            {
+                "name": "lan",
+                "url": "http://192.168.1.5:8080/v1/chat/completions",
+                "models": ["m3"],
+                "discovered": False,
+            },
+        ]
+        with (
+            patch("bench_compare.probe_endpoint", return_value=None),
+            patch("bench_compare.ask_scan_permission", return_value=True),
+            patch("bench_compare.scan_home_dirs", return_value=scanned),
+            patch("bench_compare.load_excluded_providers", return_value=[]),
+        ):
+            providers = bc.discover_providers(ask_permission=True)
+        assert [p["name"] for p in providers] == ["local", "lan"]
+
+    def test_is_local_url(self):
+        for url in (
+            "http://localhost:8000/v1",
+            "http://127.0.0.1:4000/v1",
+            "http://[::1]:4000/v1",
+            "http://192.168.1.5:8080/v1",
+            "http://10.0.0.2:8000/v1",
+            "http://172.16.5.1:8000/v1",
+            "http://mybox.local:8000/v1",
+            "http://host.docker.internal:8000/v1",
+        ):
+            assert bc.is_local_url(url) is True, url
+        for url in (
+            "https://api.openai.com/v1",
+            "https://api.stepfun.com/v1",
+            "http://8.8.8.8:8000/v1",
+            "",
+            "not a url",
+        ):
+            assert bc.is_local_url(url) is False, url
+
+    def test_load_excluded_providers_and_match(self, tmp_path):
+        cfg = tmp_path / "providers.json"
+        cfg.write_text('{"exclude": ["LiteLLM", "127.0.0.1:4000"]}')
+        patterns = bc.load_excluded_providers(cfg)
+        assert patterns == ["litellm", "127.0.0.1:4000"]
+        assert bc.is_excluded_provider({"name": "litellm (local)", "url": "http://x/v1"}, patterns) is True
+        assert bc.is_excluded_provider({"name": "proxy", "url": "http://127.0.0.1:4000/v1"}, patterns) is True
+        assert bc.is_excluded_provider({"name": "omlx", "url": "http://localhost:8000/v1"}, patterns) is False
+
+    def test_load_excluded_providers_missing_file(self, tmp_path):
+        assert bc.load_excluded_providers(tmp_path / "missing.json") == []
+
     def test_ask_scan_permission_yes(self, monkeypatch):
         monkeypatch.setattr("builtins.input", lambda _: "y")
         assert bc.ask_scan_permission() is True

@@ -41,6 +41,7 @@ outputs/
 # Benchmark data (contains real API keys and metrics)
 benchmarks.csv
 model-provider-benchmarks.csv
+model-provider-benchmark-summary.csv
 agent-benchmarks.csv
 agent-benchmark-summary.csv
 
