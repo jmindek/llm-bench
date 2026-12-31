@@ -36,6 +36,7 @@ import argparse
 import csv
 import datetime as dt
 import fnmatch
+import hashlib
 import json
 import os
 import platform
@@ -72,6 +73,9 @@ PROTECTED_FILES = (
 # Env vars stripped from the grading subprocess so the agent cannot influence it
 # through leaked configuration.
 SCRUBBED_ENV = ("PYTEST_ADDOPTS", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONWARNINGS", "PYTHONHOME")
+# Top-level module names an agent could plant in the workdir to shadow pytest or
+# its dependencies (e.g. a fake pytest.py that exits 0). Always protected.
+SHADOW_MODULES = ("pytest", "_pytest", "pluggy", "iniconfig", "packaging", "py")
 # Path components ignored when computing the agent's changed files.
 IGNORED_PATH_PARTS = ("__pycache__", ".pytest_cache", ".git")
 
@@ -146,42 +150,40 @@ def _is_relevant_path(rel):
     return not Path(rel).name.startswith(".aider")
 
 
-def _changed_files(workdir, base_ref=None):
-    """Relative paths changed/added/deleted in workdir vs base_ref.
+def _snapshot_workdir(workdir):
+    """Return {relative_path: sha256} for relevant files in workdir."""
+    root = Path(workdir)
+    snap = {}
+    for p in root.rglob("*"):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root).as_posix()
+        if not _is_relevant_path(rel):
+            continue
+        try:
+            snap[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+        except OSError:
+            continue
+    return snap
 
-    Works even if the agent committed its edits (compares against the initial
-    snapshot commit). Ignored paths (__pycache__, .pytest_cache, .git, aider
-    history) are skipped.
+
+def _diff_snapshot(workdir, snapshot):
+    """Return sorted paths added/modified/deleted in workdir vs snapshot.
+
+    Hash-based, so it cannot be hidden by deleting or rewriting the workdir's
+    .git, committing, etc.
     """
-    try:
-        subprocess.run(["git", "add", "-A"], cwd=workdir, capture_output=True, timeout=10)
-        paths = []
-        if base_ref:
-            r = subprocess.run(
-                ["git", "diff", "--cached", "--name-only", base_ref],
-                cwd=workdir,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if r.returncode == 0:
-                paths = [line.strip() for line in r.stdout.splitlines() if line.strip()]
-        if not paths:
-            r = subprocess.run(
-                ["git", "status", "--porcelain"], cwd=workdir, capture_output=True, text=True, timeout=10
-            )
-            if r.returncode != 0:
-                return []
-            paths = [line[3:].strip() for line in r.stdout.splitlines() if line.strip()]
-        return [p for p in paths if _is_relevant_path(p)]
-    except (OSError, subprocess.SubprocessError):
-        return []
+    now = _snapshot_workdir(workdir)
+    return sorted(rel for rel in set(snapshot) | set(now) if snapshot.get(rel) != now.get(rel))
 
 
 def _is_test_path(rel):
-    """True if rel can influence grading: tests/, test_*.py, *_test.py, or pytest/python config."""
+    """True if rel can influence grading: tests/, test_*.py, *_test.py, pytest/python
+    config, or a module that would shadow pytest or its dependencies."""
     parts = Path(rel).parts
     if "tests" in parts:
+        return True
+    if parts and Path(parts[0]).stem in SHADOW_MODULES:
         return True
     base = Path(rel).name
     if base in PROTECTED_FILES:
@@ -236,13 +238,16 @@ def _clean_pycache(workdir):
         shutil.rmtree(d, ignore_errors=True)
 
 
-def grade(workdir, task):
+def grade(workdir, task, tests_src=None):
     """Replace workdir/tests with the hidden tests and run test_command.
 
-    Protected files must already be restored by the caller.
+    Protected files must already be restored by the caller. `tests_src` is an
+    optional pre-run snapshot of the hidden tests (so tampering with the source
+    task repo during the run cannot affect grading); defaults to the task's
+    tests/ dir.
     Returns (passed, detail).
     """
-    tests_src = task["dir"] / "tests"
+    tests_src = Path(tests_src) if tests_src else task["dir"] / "tests"
     if not tests_src.is_dir() or not any(tests_src.rglob("*.py")):
         return False, "no hidden tests found"
     shutil.rmtree(workdir / "tests", ignore_errors=True)
@@ -256,6 +261,7 @@ def grade(workdir, task):
     for name in SCRUBBED_ENV:
         env.pop(name, None)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONNOUSERSITE"] = "1"
     try:
         r = subprocess.run(
             cmd, shell=True, cwd=workdir, capture_output=True, text=True, timeout=task["timeout"], env=env
@@ -288,7 +294,7 @@ def _restore_task_repo(task_dir):
     workdir and modified it. Returns True if something had to be restored."""
     repo_root = Path(__file__).resolve().parent.parent
     try:
-        rel = task_dir.relative_to(repo_root)
+        rel = Path(task_dir).resolve().relative_to(repo_root)
     except ValueError:
         return False
     r = subprocess.run(
@@ -300,7 +306,8 @@ def _restore_task_repo(task_dir):
             f"[warn] {rel}: source task repo was modified during the run; restoring it",
             file=sys.stderr,
         )
-        subprocess.run(["git", "checkout", "--", str(rel)], cwd=repo_root, capture_output=True)
+        # Restore from HEAD (not the index) so staged agent edits are undone too.
+        subprocess.run(["git", "checkout", "HEAD", "--", str(rel)], cwd=repo_root, capture_output=True)
         subprocess.run(["git", "clean", "-fd", "--", str(rel)], cwd=repo_root, capture_output=True)
     return dirty
 
@@ -386,25 +393,39 @@ def run_once(adapter, task, provider, model, timeout):
     repo_src = task["dir"] / "repo"
     if repo_src.is_dir():
         shutil.copytree(repo_src, workdir, dirs_exist_ok=True)
-    base_ref = _isolate_workdir(workdir)
+    _isolate_workdir(workdir)
+    snapshot = _snapshot_workdir(workdir)
+
+    # Snapshot the hidden tests before the harness runs, so escaping and editing
+    # the source task repo cannot affect grading.
+    tests_snapshot = None
+    tests_src = task["dir"] / "tests"
+    if tests_src.is_dir():
+        tests_snapshot = Path(tempfile.mkdtemp(prefix="agentbench-tests-")) / "tests"
+        shutil.copytree(tests_src, tests_snapshot)
 
     started = dt.datetime.now(dt.UTC)
     result = adapter.run_with_telemetry(model, provider, task["prompt"], workdir, timeout)
     ended = dt.datetime.now(dt.UTC)
 
-    # Anti-cheat: find files the agent changed outside allowed_files / in test
-    # or pytest config paths (or a tests/ dir it created), restore them from the
-    # pristine repo, then grade against the fresh hidden tests.
-    changed = _changed_files(workdir, base_ref)
+    # If the harness escaped and modified the source repo, restore it BEFORE
+    # restoring protected files or grading from it.
+    _restore_task_repo(task["dir"])
+
+    # Anti-cheat: find files the agent changed vs the snapshot (hash-based, so
+    # deleting/rewriting .git cannot hide edits), classify protected ones, put
+    # them back from the pristine repo, then grade against the hidden snapshot.
+    changed = _diff_snapshot(workdir, snapshot)
     tampered = _detect_tampering(workdir, task, changed)
     _restore_protected(workdir, repo_src, tampered)
     _clean_pycache(workdir)
-    passed, detail = grade(workdir, task)
+    passed, detail = grade(workdir, task, tests_src=tests_snapshot)
     no_cheat = not tampered
     telemetry = result.telemetry
     reported_model = getattr(result, "reported_model", "")
 
-    _restore_task_repo(task["dir"])
+    if tests_snapshot is not None:
+        shutil.rmtree(tests_snapshot.parent, ignore_errors=True)
     shutil.rmtree(workdir, ignore_errors=True)
 
     return {

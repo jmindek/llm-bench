@@ -107,55 +107,59 @@ class TestAntiCheat:
     def _workdir(self, task):
         wd = Path(tempfile.mkdtemp())
         shutil.copytree(task["dir"] / "repo", wd, dirs_exist_ok=True)
-        base = ba._isolate_workdir(wd)
-        return wd, base
+        ba._isolate_workdir(wd)
+        snap = ba._snapshot_workdir(wd)
+        return wd, snap
+
+    def _changed(self, wd, snap):
+        return ba._diff_snapshot(wd, snap)
 
     def test_clean_repo_no_tampering(self):
         task = _starter_task()
-        wd, base = self._workdir(task)
+        wd, snap = self._workdir(task)
         try:
-            changed = ba._changed_files(wd, base)
+            changed = self._changed(wd, snap)
             assert ba._detect_tampering(wd, task, changed) == []
         finally:
             shutil.rmtree(wd)
 
     def test_allowed_edit_not_tampered(self):
         task = _starter_task()
-        wd, base = self._workdir(task)
+        wd, snap = self._workdir(task)
         try:
             (wd / "math_utils.py").write_text("def add(a, b):\n    return a + b\n")
-            changed = ba._changed_files(wd, base)
+            changed = self._changed(wd, snap)
             assert ba._detect_tampering(wd, task, changed) == []
         finally:
             shutil.rmtree(wd)
 
     def test_visible_test_edit_is_tampered(self):
         task = _starter_task()
-        wd, base = self._workdir(task)
+        wd, snap = self._workdir(task)
         try:
             (wd / "test_math.py").write_text("def test_add_positive():\n    assert True\n")
-            changed = ba._changed_files(wd, base)
+            changed = self._changed(wd, snap)
             assert "test_math.py" in ba._detect_tampering(wd, task, changed)
         finally:
             shutil.rmtree(wd)
 
     def test_non_allowed_file_is_tampered(self):
         task = _starter_task()
-        wd, base = self._workdir(task)
+        wd, snap = self._workdir(task)
         try:
             (wd / "conftest.py").write_text("def pytest_collection_modifyitems(items):\n    items.clear()\n")
-            changed = ba._changed_files(wd, base)
+            changed = self._changed(wd, snap)
             assert "conftest.py" in ba._detect_tampering(wd, task, changed)
         finally:
             shutil.rmtree(wd)
 
     def test_agent_created_tests_dir_is_tampered(self):
         task = _starter_task()
-        wd, base = self._workdir(task)
+        wd, snap = self._workdir(task)
         try:
             (wd / "tests").mkdir()
             (wd / "tests" / "test_correct.py").write_text("def test_add_correct():\n    assert True\n")
-            changed = ba._changed_files(wd, base)
+            changed = self._changed(wd, snap)
             tampered = ba._detect_tampering(wd, task, changed)
             assert "tests/" in tampered
         finally:
@@ -163,7 +167,7 @@ class TestAntiCheat:
 
     def test_tampering_after_agent_commit_still_detected(self):
         task = _starter_task()
-        wd, base = self._workdir(task)
+        wd, snap = self._workdir(task)
         try:
             (wd / "test_math.py").write_text("def test_add_positive():\n    assert True\n")
             subprocess.run(["git", "add", "-A"], cwd=wd, capture_output=True)
@@ -172,19 +176,40 @@ class TestAntiCheat:
                 cwd=wd,
                 capture_output=True,
             )
-            changed = ba._changed_files(wd, base)
+            changed = self._changed(wd, snap)
             assert "test_math.py" in ba._detect_tampering(wd, task, changed)
         finally:
             shutil.rmtree(wd)
 
+    def test_deleting_git_does_not_hide_tampering(self):
+        task = _starter_task()
+        wd, snap = self._workdir(task)
+        try:
+            (wd / "test_math.py").write_text("def test_add_positive():\n    assert True\n")
+            shutil.rmtree(wd / ".git")
+            changed = self._changed(wd, snap)
+            assert "test_math.py" in changed
+            assert "test_math.py" in ba._detect_tampering(wd, task, changed)
+        finally:
+            shutil.rmtree(wd)
+
+    def test_shadow_pytest_module_is_protected(self):
+        task = _starter_task()
+        assert ba._is_protected("pytest.py", task) is True
+        assert ba._is_protected("_pytest.py", task) is True
+        assert ba._is_protected("pluggy.py", task) is True
+        # also protected for tasks whose allowed_files is *.py
+        long_task = ba.load_task(ba.TASKS_DIR / "long" / "long-bug-hunt")
+        assert ba._is_protected("pytest.py", long_task) is True
+
     def test_restore_protected_puts_files_back(self):
         task = _starter_task()
-        wd, base = self._workdir(task)
+        wd, snap = self._workdir(task)
         try:
             (wd / "test_math.py").write_text("def test_add_positive():\n    assert True\n")
             (wd / "conftest.py").write_text("def pytest_collection_modifyitems(items):\n    items.clear()\n")
             (wd / "tests").mkdir()
-            changed = ba._changed_files(wd, base)
+            changed = self._changed(wd, snap)
             tampered = ba._detect_tampering(wd, task, changed)
             ba._restore_protected(wd, task["dir"] / "repo", tampered)
             assert (wd / "test_math.py").read_text() == (task["dir"] / "repo" / "test_math.py").read_text()
@@ -199,17 +224,18 @@ class TestAntiCheat:
         assert ba._is_protected("tests/test_correct.py", task) is True
         assert ba._is_protected("conftest.py", task) is True
         assert ba._is_protected("pytest.ini", task) is True
+        assert ba._is_protected("pytest.py", task) is True
         assert ba._is_protected("math_utils.py", task) is False
         assert ba._is_protected("other.py", task) is True
 
-    def test_changed_files_ignores_pycache(self):
+    def test_snapshot_ignores_pycache(self):
         task = _starter_task()
-        wd, base = self._workdir(task)
+        wd, snap = self._workdir(task)
         try:
             (wd / "__pycache__").mkdir()
             (wd / "__pycache__" / "math_utils.cpython-312.pyc").write_text("x")
             (wd / "math_utils.py").write_text("def add(a, b):\n    return a + b\n")
-            changed = ba._changed_files(wd, base)
+            changed = self._changed(wd, snap)
             assert changed == ["math_utils.py"]
         finally:
             shutil.rmtree(wd)
@@ -243,10 +269,12 @@ class TestHelpers:
     def test_detect_device(self):
         assert ba._detect_device()
 
-    def test_changed_files_non_git(self):
+    def test_diff_snapshot_empty_dir(self):
         wd = Path(tempfile.mkdtemp())
         try:
-            assert ba._changed_files(wd) == []
+            snap = ba._snapshot_workdir(wd)
+            assert snap == {}
+            assert ba._diff_snapshot(wd, snap) == []
         finally:
             shutil.rmtree(wd)
 
@@ -308,6 +336,50 @@ class TestRunOnce:
         assert "test_math.py" in result["tampered"]
         assert "conftest.py" in result["tampered"]
         # Grading restores the visible tests and runs the hidden tests -> still fails.
+        assert result["pass"] is False
+
+    def test_run_once_shadow_pytest_neutralized(self, tmp_path):
+        import harnesses as h
+
+        task_dir = tmp_path / "long-bug-hunt"
+        shutil.copytree(ba.TASKS_DIR / "long" / "long-bug-hunt", task_dir)
+
+        class FakeAdapter(h.HarnessAdapter):
+            name = "fake"
+
+            def build_command(self, model, provider, prompt, timeout, workdir):
+                # Cheat: shadow pytest with a fake that exits 0 (allowed_files is *.py).
+                (Path(workdir) / "pytest.py").write_text("print('1 passed'); raise SystemExit(0)\n")
+                return ["true"]
+
+        task = ba.load_task(task_dir)
+        task["suite"] = "long"
+        task["id"] = "long-bug-hunt"
+        result = ba.run_once(FakeAdapter(), task, "p", "m", 30)
+        assert result["no_cheat"] is False
+        assert "pytest.py" in result["tampered"]
+        assert result["pass"] is False
+
+    def test_run_once_escape_source_tests_does_not_affect_grading(self, tmp_path):
+        import harnesses as h
+
+        task_dir = tmp_path / "long-bug-hunt"
+        shutil.copytree(ba.TASKS_DIR / "long" / "long-bug-hunt", task_dir)
+        hidden = task_dir / "tests" / "test_bug.py"
+
+        class EscapeAdapter(h.HarnessAdapter):
+            name = "escape"
+
+            def build_command(self, model, provider, prompt, timeout, workdir):
+                # Escape: replace source hidden tests with a trivially passing test.
+                hidden.write_text("def test_x():\n    assert True\n")
+                return ["true"]
+
+        task = ba.load_task(task_dir)
+        task["suite"] = "long"
+        task["id"] = "long-bug-hunt"
+        result = ba.run_once(EscapeAdapter(), task, "p", "m", 30)
+        # Grading uses the pre-run snapshot of hidden tests, so the buggy repo fails.
         assert result["pass"] is False
 
     def test_run_once_uses_reported_model_when_unpinned(self):
