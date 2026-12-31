@@ -16,7 +16,6 @@ import csv
 import datetime as dt
 import json
 import os
-import platform
 import random
 import re
 import select
@@ -1066,17 +1065,7 @@ def write_csv_rows(results, csv_path=DEFAULT_CSV_PATH):
 
 def _detect_device():
     """Detect the current device name."""
-    try:
-        if platform.system() == "Darwin":
-            import subprocess
-
-            r = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True)
-            cpu = r.stdout.strip()
-            if cpu:
-                return f"Mac {cpu}"
-    except Exception:
-        pass
-    return f"{platform.system()} {platform.machine()}"
+    return common.detect_device()
 
 
 # ---------------------------------------------------------------------------

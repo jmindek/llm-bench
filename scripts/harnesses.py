@@ -9,7 +9,8 @@ captures telemetry. Invocations were verified against the installed CLIs:
             <url> --openai-api-key <key> --message <prompt>
             --model openai/<m> --file <file> ...
   llx       llx exec --json -y --timeout <t> --model <m> --provider <p> <prompt>
-  opencode  opencode run --model provider/model --format json --auto <message>
+  opencode  opencode run --standalone --model provider/model --format json
+            --auto <message>   (with XDG_DATA_HOME isolated per run)
   omp       omp --print --mode json --no-session --no-extensions --no-skills
             --no-rules --no-context-files --auto-approve --model <m>
             [--provider <p>] <prompt>
@@ -77,6 +78,10 @@ class HarnessAdapter:
         """Adapt a reference model id to this harness's CLI format. Default: unchanged."""
         return model
 
+    def default_model(self):
+        """Model the harness would use with no --model, if known from its own config."""
+        return None
+
     def extra_env(self, workdir):
         """Extra environment variables for this harness. Override per harness."""
         return {}
@@ -139,12 +144,28 @@ class OpenCodeAdapter(HarnessAdapter):
 
     def build_command(self, model, provider, prompt, timeout, workdir):
         # opencode run pins the model as provider/model; --auto approves tools.
-        # Omit --model when empty so opencode uses its configured default.
-        cmd = [self.binary(), "run"]
+        # --standalone uses a private server (the background one is shared
+        # across runs); omit --model when empty so opencode uses its default.
+        cmd = [self.binary(), "run", "--standalone"]
         if model:
             cmd += ["--model", model]
         cmd += ["--format", "json", "--auto", prompt]
         return cmd
+
+    def extra_env(self, workdir):
+        # Isolate opencode's data dir (session DB, snapshots) per run so repeats
+        # cannot reuse state. Config (~/.config/opencode) stays shared.
+        self._data_dir = Path(tempfile.mkdtemp(prefix="opencode-data-"))
+        return {"XDG_DATA_HOME": str(self._data_dir)}
+
+    def run(self, model, provider, prompt, workdir, timeout):
+        self._data_dir = None
+        try:
+            return super().run(model, provider, prompt, workdir, timeout)
+        finally:
+            if self._data_dir:
+                shutil.rmtree(self._data_dir, ignore_errors=True)
+                self._data_dir = None
 
     def parse_telemetry(self, stdout):
         return _extract_usage(stdout)
@@ -156,21 +177,35 @@ class OpenCodeAdapter(HarnessAdapter):
             return model
         return f"{_opencode_default_provider()}/{model}"
 
+    def default_model(self):
+        return _opencode_default_model()
 
-def _opencode_default_provider():
-    """Provider prefix of opencode's configured default model (fallback 'litellm')."""
-    for p in (
-        Path.home() / ".config/opencode/opencode.json",
-        Path.cwd() / "opencode.jsonc",
-        Path.cwd() / "opencode.json",
-    ):
+
+def _opencode_default_model():
+    """opencode's configured default model (e.g. 'litellm/Qwen3.8-27B-Turbo-1M'), or None."""
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    candidates = []
+    if xdg:
+        candidates.append(Path(xdg) / "opencode" / "opencode.json")
+    candidates.append(Path.home() / ".config/opencode/opencode.json")
+    candidates.append(Path.cwd() / "opencode.jsonc")
+    candidates.append(Path.cwd() / "opencode.json")
+    for p in candidates:
         try:
             data = json.loads(p.read_text())
         except (OSError, ValueError):
             continue
         model = data.get("model") if isinstance(data, dict) else None
-        if isinstance(model, str) and "/" in model:
-            return model.split("/", 1)[0]
+        if isinstance(model, str) and model:
+            return model
+    return None
+
+
+def _opencode_default_provider():
+    """Provider prefix of opencode's configured default model (fallback 'litellm')."""
+    model = _opencode_default_model()
+    if model and "/" in model:
+        return model.split("/", 1)[0]
     return "litellm"
 
 

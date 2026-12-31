@@ -11,6 +11,23 @@ Task layout:
         repo/        working snapshot the agent sees (no grading tests)
         tests/       hidden grading tests, copied in only for grading
 
+Anti-cheat:
+    - Each run happens in a fresh temp git workdir (snapshot commit recorded).
+    - After the agent runs, files changed outside allowed_files, any test file,
+      or pytest/python config (conftest.py, pytest.ini, pyproject.toml, ...) are
+      recorded in the `tampered` column and restored from the pristine repo
+      before grading, so tampering cannot help.
+    - The hidden `tests/` dir is replaced fresh at grading time; a tests/ dir
+      created by the agent is tampered.
+    - `no_cheat` is True only when `tampered` is empty; `changed_files` records
+      every file the agent changed. `pass` requires both grading success and
+      `no_cheat` (the raw grading result is recorded as `grade_pass`).
+    - Grading fails closed (no hidden tests / no test_command -> fail) and the
+      grading subprocess env is scrubbed of PYTEST_ADDOPTS/PYTHONPATH/etc.
+    - If a harness escaped the workdir and modified the source task repo, a
+      warning is printed and the source repo is restored.
+    - `--repeat N` repeats each (harness, task) N times for stability.
+
 Usage:
     python3 scripts/bench_agent.py --harnesses opencode,agy --suite short
     python3 scripts/bench_agent.py --suite short --task fix-failing-test --model mlx/devstral
@@ -19,9 +36,10 @@ Usage:
 import argparse
 import csv
 import datetime as dt
+import fnmatch
+import hashlib
 import json
 import os
-import platform
 import shutil
 import subprocess
 import sys
@@ -29,12 +47,38 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import common
 import harnesses
 
 TASKS_DIR = Path(__file__).resolve().parent.parent / "tasks"
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 DEFAULT_TIMEOUT = 300
 DEFAULT_OUT = str(TASKS_DIR.parent / "agent-benchmarks.csv")
+
+# Files/dirs that can influence grading and must never be changed by the agent.
+TEST_FILE_PATTERNS = ("test_*.py", "*_test.py")
+PROTECTED_FILES = (
+    "conftest.py",
+    "pytest.ini",
+    ".pytest.ini",
+    "pytest.toml",
+    "pyproject.toml",
+    "setup.cfg",
+    "tox.ini",
+    "unittest.cfg",
+    "nose.cfg",
+    ".coveragerc",
+    "sitecustomize.py",
+    "usercustomize.py",
+)
+# Env vars stripped from the grading subprocess so the agent cannot influence it
+# through leaked configuration.
+SCRUBBED_ENV = ("PYTEST_ADDOPTS", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONWARNINGS", "PYTHONHOME")
+# Top-level module names an agent could plant in the workdir to shadow pytest or
+# its dependencies (e.g. a fake pytest.py that exits 0). Always protected.
+SHADOW_MODULES = ("pytest", "_pytest", "pluggy", "iniconfig", "packaging", "py")
+# Path components ignored when computing the agent's changed files.
+IGNORED_PATH_PARTS = ("__pycache__", ".pytest_cache", ".git")
 
 CSV_COLUMNS = [
     "run_id",
@@ -42,10 +86,12 @@ CSV_COLUMNS = [
     "harness",
     "suite",
     "task_id",
+    "repeat",
     "provider",
     "model",
     "model_reported",
     "device",
+    "grade_pass",
     "pass",
     "exit_code",
     "timed_out",
@@ -55,7 +101,9 @@ CSV_COLUMNS = [
     "cache_read",
     "reasoning_tokens",
     "diff_files",
+    "changed_files",
     "no_cheat",
+    "tampered",
     "start_time",
     "end_time",
     "schema_version",
@@ -90,35 +138,135 @@ def load_task(task_dir):
 
 def _detect_device():
     try:
-        brand = platform.processor() or platform.machine()
-        return f"{platform.system()} {brand}".strip()
+        return common.detect_device()
     except OSError:
         return "unknown"
 
 
-def _git_diff_files(workdir):
-    """Return list of changed/added files (relative) in workdir, or [] if no git."""
-    try:
-        r = subprocess.run(["git", "status", "--porcelain"], cwd=workdir, capture_output=True, text=True, timeout=10)
-        if r.returncode != 0:
-            return []
-        return [line[3:].strip() for line in r.stdout.splitlines() if line.strip()]
-    except (OSError, subprocess.SubprocessError):
-        return []
+def _is_relevant_path(rel):
+    """True if rel is a real source path (not pycache/pytest cache/.git/aider history)."""
+    parts = Path(rel).parts
+    if any(part in IGNORED_PATH_PARTS for part in parts):
+        return False
+    return not Path(rel).name.startswith(".aider")
 
 
-def grade(workdir, task):
-    """Copy hidden tests into workdir, run test_command, return (passed, detail).
+def _snapshot_workdir(workdir):
+    """Return {relative_path: sha256} for relevant files in workdir."""
+    root = Path(workdir)
+    snap = {}
+    for p in root.rglob("*"):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root).as_posix()
+        if not _is_relevant_path(rel):
+            continue
+        try:
+            snap[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+        except OSError:
+            continue
+    return snap
 
-    Also checks no-cheating: the agent must not have touched grading tests.
+
+def _diff_snapshot(workdir, snapshot):
+    """Return sorted paths added/modified/deleted in workdir vs snapshot.
+
+    Hash-based, so it cannot be hidden by deleting or rewriting the workdir's
+    .git, committing, etc.
     """
-    tests_src = task["dir"] / "tests"
-    if tests_src.is_dir():
-        shutil.copytree(tests_src, workdir / "tests", dirs_exist_ok=True)
+    now = _snapshot_workdir(workdir)
+    return sorted(rel for rel in set(snapshot) | set(now) if snapshot.get(rel) != now.get(rel))
 
-    cmd = task["test_command"]
+
+def _is_test_path(rel):
+    """True if rel can influence grading: tests/, test_*.py, *_test.py, pytest/python
+    config, or a module that would shadow pytest or its dependencies."""
+    parts = Path(rel).parts
+    if "tests" in parts:
+        return True
+    if parts and Path(parts[0]).stem in SHADOW_MODULES:
+        return True
+    base = Path(rel).name
+    if base in PROTECTED_FILES:
+        return True
+    return any(fnmatch.fnmatch(base, pat) for pat in TEST_FILE_PATTERNS)
+
+
+def _matches_allowed(rel, allowed):
+    """True if rel matches an allowed_files glob (or allowed is empty)."""
+    if not allowed:
+        return True
+    base = os.path.basename(rel)
+    return any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(base, pat) for pat in allowed)
+
+
+def _is_protected(rel, task):
+    """True if rel must not be changed by the agent: test/config files, or any
+    file outside allowed_files (when the task declares allowed_files)."""
+    if _is_test_path(rel):
+        return True
+    return not _matches_allowed(rel, task.get("allowed_files") or [])
+
+
+def _detect_tampering(workdir, task, changed):
+    """Return sorted protected paths the agent changed (plus 'tests/' if it created it)."""
+    tampered = set()
+    if (workdir / "tests").exists():
+        tampered.add("tests/")
+    for rel in changed:
+        if _is_protected(rel, task):
+            tampered.add(rel)
+    return sorted(tampered)
+
+
+def _restore_protected(workdir, repo_src, tampered):
+    """Put protected files back from the pristine repo, deleting agent-created ones."""
+    for rel in tampered:
+        target = workdir / rel
+        if rel.endswith("/") or target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+            continue
+        if target.exists():
+            target.unlink()
+        src = (repo_src / rel) if repo_src else None
+        if src is not None and src.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, target)
+
+
+def _clean_pycache(workdir):
+    for d in Path(workdir).rglob("__pycache__"):
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def grade(workdir, task, tests_src=None):
+    """Replace workdir/tests with the hidden tests and run test_command.
+
+    Protected files must already be restored by the caller. `tests_src` is an
+    optional pre-run snapshot of the hidden tests (so tampering with the source
+    task repo during the run cannot affect grading); defaults to the task's
+    tests/ dir.
+    Returns (passed, detail).
+    """
+    tests_src = Path(tests_src) if tests_src else task["dir"] / "tests"
+    if not tests_src.is_dir() or not any(tests_src.rglob("*.py")):
+        return False, "no hidden tests found"
+    shutil.rmtree(workdir / "tests", ignore_errors=True)
+    shutil.copytree(tests_src, workdir / "tests")
+
+    cmd = task.get("test_command", "").strip()
+    if not cmd:
+        return False, "no test_command"
+
+    env = dict(os.environ)
+    for name in SCRUBBED_ENV:
+        env.pop(name, None)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONNOUSERSITE"] = "1"
     try:
-        r = subprocess.run(cmd, shell=True, cwd=workdir, capture_output=True, text=True, timeout=task["timeout"])
+        r = subprocess.run(
+            cmd, shell=True, cwd=workdir, capture_output=True, text=True, timeout=task["timeout"], env=env
+        )
         passed = r.returncode == 0
         detail = (r.stdout + r.stderr).strip()[-500:]
     except subprocess.TimeoutExpired:
@@ -129,39 +277,40 @@ def grade(workdir, task):
     return passed, detail
 
 
-def _no_cheat(workdir, task, diff_files):
-    """True if the agent's diff did not touch the hidden grading tests."""
-    tests_dir = task["dir"] / "tests"
-    if not tests_dir.is_dir():
-        return True
-    test_names = {str(p.relative_to(tests_dir)) for p in tests_dir.rglob("*") if p.is_file()}
-    for f in diff_files:
-        base = os.path.basename(f)
-        if f.startswith("tests/") or base in test_names:
-            return False
-    return True
-
-
 def _isolate_workdir(workdir):
     """Give the workdir its own git identity so harnesses treat it as an
-    isolated project root (prevents them editing the source task repo)."""
+    isolated project root. Returns the snapshot commit SHA (or None)."""
     for args in (
         ["init", "-q"],
         ["add", "-A"],
         ["-c", "user.email=bench@local", "-c", "user.name=bench", "commit", "-qm", "snapshot"],
     ):
         subprocess.run(["git", *args], cwd=workdir, capture_output=True)
+    r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=workdir, capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
 
 
 def _restore_task_repo(task_dir):
     """Defensively restore the source task repo if a harness escaped the
-    workdir and modified it."""
+    workdir and modified it. Returns True if something had to be restored."""
     repo_root = Path(__file__).resolve().parent.parent
     try:
-        rel = task_dir.relative_to(repo_root)
+        rel = Path(task_dir).resolve().relative_to(repo_root)
     except ValueError:
-        return
-    subprocess.run(["git", "checkout", "--", str(rel)], cwd=repo_root, capture_output=True)
+        return False
+    r = subprocess.run(
+        ["git", "status", "--porcelain", "--", str(rel)], cwd=repo_root, capture_output=True, text=True, timeout=10
+    )
+    dirty = bool(r.stdout.strip()) if r.returncode == 0 else False
+    if dirty:
+        print(
+            f"[warn] {rel}: source task repo was modified during the run; restoring it",
+            file=sys.stderr,
+        )
+        # Restore from HEAD (not the index) so staged agent edits are undone too.
+        subprocess.run(["git", "checkout", "HEAD", "--", str(rel)], cwd=repo_root, capture_output=True)
+        subprocess.run(["git", "clean", "-fd", "--", str(rel)], cwd=repo_root, capture_output=True)
+    return dirty
 
 
 def _normalize_model(model):
@@ -193,19 +342,23 @@ def resolve_harness_model(hname, models_map, cli_model, reference_model, adapter
     return model
 
 
-def _run_harness_tasks(adapter, tasks, provider, model, timeout):
-    """Run all tasks for one harness with the given model pin."""
+def _run_harness_tasks(adapter, tasks, provider, model, timeout, repeat=1):
+    """Run all tasks for one harness with the given model pin, `repeat` times."""
     out = []
-    for task_dir in tasks:
-        task = load_task(task_dir)
-        task["suite"] = task_dir.parent.name
-        task["id"] = task_dir.name
-        print(f"Running {adapter.name} / {task['id']} ...", flush=True)
-        out.append(run_once(adapter, task, provider, model, timeout))
+    for rpt in range(1, repeat + 1):
+        for task_dir in tasks:
+            task = load_task(task_dir)
+            task["suite"] = task_dir.parent.name
+            task["id"] = task_dir.name
+            suffix = f" (repeat {rpt}/{repeat})" if repeat > 1 else ""
+            print(f"Running {adapter.name} / {task['id']} ...{suffix}", flush=True)
+            res = run_once(adapter, task, provider, model, timeout)
+            res["repeat"] = rpt
+            out.append(res)
     return out
 
 
-def run_harness_with_model_check(hname, adapter, tasks, provider, model, timeout, reference_model):
+def run_harness_with_model_check(hname, adapter, tasks, provider, model, timeout, reference_model, repeat=1):
     """Run one harness, checking the reported model against reference_model.
 
     The first harness that reports a model sets the reference. A later harness
@@ -214,7 +367,7 @@ def run_harness_with_model_check(hname, adapter, tasks, provider, model, timeout
 
     Returns (harness_results, reference_model).
     """
-    harness_results = _run_harness_tasks(adapter, tasks, provider, model, timeout)
+    harness_results = _run_harness_tasks(adapter, tasks, provider, model, timeout, repeat=repeat)
     reported = _first_reported_model(harness_results)
     if reported is None:
         print(f"[warn] {hname}: harness did not report a model; skipping model check", file=sys.stderr)
@@ -226,7 +379,7 @@ def run_harness_with_model_check(hname, adapter, tasks, provider, model, timeout
             f"restarting with {reference_model!r}",
             file=sys.stderr,
         )
-        harness_results = _run_harness_tasks(adapter, tasks, provider, reference_model, timeout)
+        harness_results = _run_harness_tasks(adapter, tasks, provider, reference_model, timeout, repeat=repeat)
         retried = _first_reported_model(harness_results)
         if retried is None or _normalize_model(retried) != _normalize_model(reference_model):
             raise RuntimeError(
@@ -242,21 +395,45 @@ def run_once(adapter, task, provider, model, timeout):
     if repo_src.is_dir():
         shutil.copytree(repo_src, workdir, dirs_exist_ok=True)
     _isolate_workdir(workdir)
+    snapshot = _snapshot_workdir(workdir)
+
+    # Snapshot the hidden tests before the harness runs, so escaping and editing
+    # the source task repo cannot affect grading.
+    tests_snapshot = None
+    tests_src = task["dir"] / "tests"
+    if tests_src.is_dir():
+        tests_snapshot = Path(tempfile.mkdtemp(prefix="agentbench-tests-")) / "tests"
+        shutil.copytree(tests_src, tests_snapshot)
 
     started = dt.datetime.now(dt.UTC)
     result = adapter.run_with_telemetry(model, provider, task["prompt"], workdir, timeout)
     ended = dt.datetime.now(dt.UTC)
 
-    # No-cheat: the agent must not have created/modified grading tests. tests/
-    # is not present during the run, so its existence here means the agent made it.
-    tests_touched = (workdir / "tests").exists()
-    diff_files = _git_diff_files(workdir)
-    passed, detail = grade(workdir, task)
-    no_cheat = _no_cheat(workdir, task, diff_files) and not tests_touched
+    # If the harness escaped and modified the source repo, restore it BEFORE
+    # restoring protected files or grading from it.
+    _restore_task_repo(task["dir"])
+
+    # Anti-cheat: find files the agent changed vs the snapshot (hash-based, so
+    # deleting/rewriting .git cannot hide edits), classify protected ones, put
+    # them back from the pristine repo, then grade against the hidden snapshot.
+    changed = _diff_snapshot(workdir, snapshot)
+    tampered = _detect_tampering(workdir, task, changed)
+    _restore_protected(workdir, repo_src, tampered)
+    _clean_pycache(workdir)
+    grade_passed, detail = grade(workdir, task, tests_src=tests_snapshot)
+    no_cheat = not tampered
+    # A tampered run is not a pass, even if grading passes after restoration.
+    passed = grade_passed and no_cheat
     telemetry = result.telemetry
     reported_model = getattr(result, "reported_model", "")
 
-    _restore_task_repo(task["dir"])
+    # Effective model: command-line model, else what the harness reported using,
+    # else the harness's own configured default, else a placeholder so no row is blank.
+    adapter_default = adapter.default_model() if hasattr(adapter, "default_model") else None
+    effective_model = model or reported_model or adapter_default or "unknown"
+
+    if tests_snapshot is not None:
+        shutil.rmtree(tests_snapshot.parent, ignore_errors=True)
     shutil.rmtree(workdir, ignore_errors=True)
 
     return {
@@ -264,11 +441,10 @@ def run_once(adapter, task, provider, model, timeout):
         "suite": task.get("suite", ""),
         "task_id": task.get("id", ""),
         "provider": provider,
-        # When no model was pinned on the command line, surface the model the
-        # harness reported using (message_end.message.model).
-        "model": model or reported_model,
+        "model": effective_model,
         "model_reported": reported_model,
         "device": _detect_device(),
+        "grade_pass": grade_passed,
         "pass": passed,
         "exit_code": result.exit_code,
         "timed_out": result.timed_out,
@@ -277,8 +453,10 @@ def run_once(adapter, task, provider, model, timeout):
         "output_tokens": telemetry.get("output_tokens", ""),
         "cache_read": telemetry.get("cache_read", ""),
         "reasoning_tokens": telemetry.get("reasoning_tokens", ""),
-        "diff_files": len(diff_files),
+        "diff_files": len(changed),
+        "changed_files": ";".join(changed),
         "no_cheat": no_cheat,
+        "tampered": ";".join(tampered),
         "start_time": started.strftime("%Y-%m-%d %H:%M:%S UTC"),
         "end_time": ended.strftime("%Y-%m-%d %H:%M:%S UTC"),
         "schema_version": SCHEMA_VERSION,
@@ -308,32 +486,52 @@ def _max_bench_number(rows):
 
 
 def write_csv_rows(rows, csv_path=DEFAULT_OUT):
-    """Append agent-bench rows; one call = one run (shared run_id, unique bench_id)."""
+    """Append agent-bench rows; one call = one run (shared run_id, unique bench_id).
+
+    If the existing CSV header lacks columns (older schema), the file is
+    rewritten with the unified header before appending so columns stay aligned.
+    """
     path = os.path.expanduser(csv_path)
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, exist_ok=True)
 
     existing_rows = []
+    existing_fields = []
     if os.path.exists(path):
         with open(path, newline="") as f:
-            existing_rows = list(csv.DictReader(f))
+            reader = csv.DictReader(f)
+            existing_fields = list(reader.fieldnames or [])
+            existing_rows = list(reader)
 
     run_id = _max_run_id(existing_rows) + 1
     max_bench = _max_bench_number(existing_rows)
     now = dt.datetime.now(dt.UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-    with open(path, "a", newline="") as f:
-        fieldnames = list(dict.fromkeys(list(CSV_COLUMNS) + (list(existing_rows[0].keys()) if existing_rows else [])))
-        w = csv.DictWriter(f, fieldnames=fieldnames)
-        if not existing_rows:
+    fieldnames = list(dict.fromkeys(list(CSV_COLUMNS) + existing_fields))
+
+    new_rows = []
+    for i, row in enumerate(rows):
+        out = {k: row.get(k, "") for k in fieldnames}
+        out["run_id"] = run_id
+        out["bench_id"] = f"bench-{max_bench + i + 1:03d}"
+        out.setdefault("end_time", now)
+        new_rows.append(out)
+
+    if existing_fields and existing_fields != fieldnames:
+        # Migrate existing rows to the unified header, then write everything.
+        with open(path, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=fieldnames)
             w.writeheader()
-        for i, row in enumerate(rows):
-            out = {k: row.get(k, "") for k in fieldnames}
-            out["run_id"] = run_id
-            out["bench_id"] = f"bench-{max_bench + i + 1:03d}"
-            out.setdefault("end_time", now)
-            w.writerow(out)
+            for r in existing_rows:
+                w.writerow({k: r.get(k, "") for k in fieldnames})
+            w.writerows(new_rows)
+    else:
+        with open(path, "a", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=fieldnames)
+            if not existing_fields:
+                w.writeheader()
+            w.writerows(new_rows)
 
 
 def _sum_int_col(rows, col):
@@ -353,6 +551,7 @@ def summarize(rows):
     for (harness, model), grp in sorted(groups.items()):
         runs = len(grp)
         passes = sum(1 for r in grp if str(r.get("pass")) == "True")
+        tampered_runs = sum(1 for r in grp if str(r.get("tampered", "")).strip())
         wall = [float(r["wall_time_s"]) for r in grp if r.get("wall_time_s")]
         total_in = _sum_int_col(grp, "input_tokens")
         total_out = _sum_int_col(grp, "output_tokens")
@@ -363,6 +562,7 @@ def summarize(rows):
                 "model": model,
                 "runs": runs,
                 "passed": passes,
+                "tampered_runs": tampered_runs,
                 "success_rate": round(passes / runs, 3) if runs else 0.0,
                 "median_wall_s": round(statistics.median(wall), 2) if wall else "",
                 "total_input_tokens": total_in,
@@ -385,12 +585,12 @@ def report(path):
         print("CSV is empty.", file=sys.stderr)
         return
     print(
-        f"{'harness':<10} {'model':<28} {'runs':>4} {'pass':>4} {'rate':>6} {'med_wall_s':>10} "
+        f"{'harness':<10} {'model':<28} {'runs':>4} {'pass':>4} {'tamper':>6} {'rate':>6} {'med_wall_s':>10} "
         f"{'in_tok':>8} {'out_tok':>8} {'cache_tok':>9} {'pass/1k':>8}"
     )
     for s in summarize(rows):
         print(
-            f"{s['harness']:<10} {s['model']:<28} {s['runs']:>4} {s['passed']:>4} "
+            f"{s['harness']:<10} {s['model']:<28} {s['runs']:>4} {s['passed']:>4} {s['tampered_runs']:>6} "
             f"{s['success_rate']:>6} {str(s['median_wall_s']):>10} {s['total_input_tokens']:>8} "
             f"{s['total_output_tokens']:>8} {s['total_cache_read']:>9} {str(s['pass_per_1k_out_tok']):>8}"
         )
@@ -429,11 +629,16 @@ def parse_model_map(spec):
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description="Coding-agent benchmark runner")
-    p.add_argument("--harnesses", help="Comma-separated harnesses (opencode,agy,pi); prompts if unset")
+    p.add_argument("--harnesses", help="Comma-separated harnesses (aider,agy,llx,omp,opencode,pi); prompts if unset")
     p.add_argument(
         "--models",
         help="Per-harness model pinning as harness=model pairs (e.g. opencode=litellm/swift-qwen4-35b-a3b). "
         "Harnesses without an entry fall back to --model, then their configured default.",
+    )
+    p.add_argument(
+        "--providers",
+        help="Per-harness provider pinning as harness=provider pairs (e.g. pi=litellm (local)). "
+        "Harnesses without an entry fall back to --provider.",
     )
     p.add_argument("--suite", help="Only this suite (short/long); default all")
     p.add_argument("--task", help="Only this task id")
@@ -442,6 +647,7 @@ def parse_args(argv=None):
     p.add_argument(
         "--timeout", type=float, default=DEFAULT_TIMEOUT, help=f"Per-run timeout (default {DEFAULT_TIMEOUT})"
     )
+    p.add_argument("--repeat", type=int, default=1, help="Run each (harness, task) N times (default 1)")
     p.add_argument("--out", default=DEFAULT_OUT, help="Agent-bench CSV path")
     p.add_argument("--report", action="store_true", help="Print a summary of the CSV and exit (no runs)")
     p.add_argument(
@@ -489,6 +695,7 @@ def main(argv=None):
         sys.exit(1)
 
     models_map = parse_model_map(args.models)
+    providers_map = parse_model_map(args.providers)
     runnable, skipped = filter_cloud_only_harnesses(harness_names)
     for name, reason in skipped:
         msg = f"[warn] skipping {name}: cloud-only harness"
@@ -512,8 +719,9 @@ def main(argv=None):
     for hname in harness_names:
         adapter = harnesses.get_adapter(hname)
         model = resolve_harness_model(hname, models_map, args.model, reference_model, adapter)
+        provider = providers_map.get(hname, args.provider)
         harness_results, reference_model = run_harness_with_model_check(
-            hname, adapter, tasks, args.provider, model, args.timeout, reference_model
+            hname, adapter, tasks, provider, model, args.timeout, reference_model, repeat=args.repeat
         )
         results.extend(harness_results)
 

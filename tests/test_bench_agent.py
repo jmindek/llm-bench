@@ -2,6 +2,7 @@
 
 import csv
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -60,25 +61,187 @@ class TestGrading:
         finally:
             shutil.rmtree(wd)
 
-
-class TestNoCheating:
-    def test_clean_repo_no_cheat(self):
-        task = _starter_task()
+    def test_grade_fails_closed_without_hidden_tests(self, tmp_path):
+        task = dict(_starter_task())
+        task["dir"] = tmp_path
         wd = Path(tempfile.mkdtemp())
         try:
-            shutil.copytree(task["dir"] / "repo", wd, dirs_exist_ok=True)
-            assert ba._no_cheat(wd, task, []) is True
+            passed, detail = ba.grade(wd, task)
+            assert passed is False
+            assert "no hidden tests" in detail
         finally:
             shutil.rmtree(wd)
 
-    def test_touching_tests_is_cheat(self):
-        task = _starter_task()
+    def test_grade_fails_closed_empty_test_command(self, tmp_path):
+        (tmp_path / "tests").mkdir()
+        (tmp_path / "tests" / "test_x.py").write_text("def test_ok():\n    assert True\n")
+        task = dict(_starter_task())
+        task["dir"] = tmp_path
+        task["test_command"] = "   "
+        wd = Path(tempfile.mkdtemp())
+        try:
+            passed, detail = ba.grade(wd, task)
+            assert passed is False
+            assert "no test_command" in detail
+        finally:
+            shutil.rmtree(wd)
+
+    def test_grade_scrubs_env(self, monkeypatch):
+        monkeypatch.setenv("PYTEST_ADDOPTS", "-k nothing")
+        monkeypatch.setenv("PYTHONPATH", "/nonexistent")
+        task = dict(_starter_task())
+        task["test_command"] = (
+            'python3 -c "import os,sys; '
+            "sys.exit(0 if ('PYTEST_ADDOPTS' not in os.environ and 'PYTHONPATH' not in os.environ) else 1)\""
+        )
         wd = Path(tempfile.mkdtemp())
         try:
             shutil.copytree(task["dir"] / "repo", wd, dirs_exist_ok=True)
-            assert ba._no_cheat(wd, task, ["tests/test_correct.py"]) is False
+            passed, detail = ba.grade(wd, task)
+            assert passed is True, detail
         finally:
             shutil.rmtree(wd)
+
+
+class TestAntiCheat:
+    def _workdir(self, task):
+        wd = Path(tempfile.mkdtemp())
+        shutil.copytree(task["dir"] / "repo", wd, dirs_exist_ok=True)
+        ba._isolate_workdir(wd)
+        snap = ba._snapshot_workdir(wd)
+        return wd, snap
+
+    def _changed(self, wd, snap):
+        return ba._diff_snapshot(wd, snap)
+
+    def test_clean_repo_no_tampering(self):
+        task = _starter_task()
+        wd, snap = self._workdir(task)
+        try:
+            changed = self._changed(wd, snap)
+            assert ba._detect_tampering(wd, task, changed) == []
+        finally:
+            shutil.rmtree(wd)
+
+    def test_allowed_edit_not_tampered(self):
+        task = _starter_task()
+        wd, snap = self._workdir(task)
+        try:
+            (wd / "math_utils.py").write_text("def add(a, b):\n    return a + b\n")
+            changed = self._changed(wd, snap)
+            assert ba._detect_tampering(wd, task, changed) == []
+        finally:
+            shutil.rmtree(wd)
+
+    def test_visible_test_edit_is_tampered(self):
+        task = _starter_task()
+        wd, snap = self._workdir(task)
+        try:
+            (wd / "test_math.py").write_text("def test_add_positive():\n    assert True\n")
+            changed = self._changed(wd, snap)
+            assert "test_math.py" in ba._detect_tampering(wd, task, changed)
+        finally:
+            shutil.rmtree(wd)
+
+    def test_non_allowed_file_is_tampered(self):
+        task = _starter_task()
+        wd, snap = self._workdir(task)
+        try:
+            (wd / "conftest.py").write_text("def pytest_collection_modifyitems(items):\n    items.clear()\n")
+            changed = self._changed(wd, snap)
+            assert "conftest.py" in ba._detect_tampering(wd, task, changed)
+        finally:
+            shutil.rmtree(wd)
+
+    def test_agent_created_tests_dir_is_tampered(self):
+        task = _starter_task()
+        wd, snap = self._workdir(task)
+        try:
+            (wd / "tests").mkdir()
+            (wd / "tests" / "test_correct.py").write_text("def test_add_correct():\n    assert True\n")
+            changed = self._changed(wd, snap)
+            tampered = ba._detect_tampering(wd, task, changed)
+            assert "tests/" in tampered
+        finally:
+            shutil.rmtree(wd)
+
+    def test_tampering_after_agent_commit_still_detected(self):
+        task = _starter_task()
+        wd, snap = self._workdir(task)
+        try:
+            (wd / "test_math.py").write_text("def test_add_positive():\n    assert True\n")
+            subprocess.run(["git", "add", "-A"], cwd=wd, capture_output=True)
+            subprocess.run(
+                ["git", "-c", "user.email=b@b", "-c", "user.name=b", "commit", "-qm", "agent"],
+                cwd=wd,
+                capture_output=True,
+            )
+            changed = self._changed(wd, snap)
+            assert "test_math.py" in ba._detect_tampering(wd, task, changed)
+        finally:
+            shutil.rmtree(wd)
+
+    def test_deleting_git_does_not_hide_tampering(self):
+        task = _starter_task()
+        wd, snap = self._workdir(task)
+        try:
+            (wd / "test_math.py").write_text("def test_add_positive():\n    assert True\n")
+            shutil.rmtree(wd / ".git")
+            changed = self._changed(wd, snap)
+            assert "test_math.py" in changed
+            assert "test_math.py" in ba._detect_tampering(wd, task, changed)
+        finally:
+            shutil.rmtree(wd)
+
+    def test_shadow_pytest_module_is_protected(self):
+        task = _starter_task()
+        assert ba._is_protected("pytest.py", task) is True
+        assert ba._is_protected("_pytest.py", task) is True
+        assert ba._is_protected("pluggy.py", task) is True
+        # also protected for tasks whose allowed_files is *.py
+        long_task = ba.load_task(ba.TASKS_DIR / "long" / "long-bug-hunt")
+        assert ba._is_protected("pytest.py", long_task) is True
+
+    def test_restore_protected_puts_files_back(self):
+        task = _starter_task()
+        wd, snap = self._workdir(task)
+        try:
+            (wd / "test_math.py").write_text("def test_add_positive():\n    assert True\n")
+            (wd / "conftest.py").write_text("def pytest_collection_modifyitems(items):\n    items.clear()\n")
+            (wd / "tests").mkdir()
+            changed = self._changed(wd, snap)
+            tampered = ba._detect_tampering(wd, task, changed)
+            ba._restore_protected(wd, task["dir"] / "repo", tampered)
+            assert (wd / "test_math.py").read_text() == (task["dir"] / "repo" / "test_math.py").read_text()
+            assert not (wd / "conftest.py").exists()
+            assert not (wd / "tests").exists()
+        finally:
+            shutil.rmtree(wd)
+
+    def test_protected_helpers(self):
+        task = _starter_task()
+        assert ba._is_protected("test_math.py", task) is True
+        assert ba._is_protected("tests/test_correct.py", task) is True
+        assert ba._is_protected("conftest.py", task) is True
+        assert ba._is_protected("pytest.ini", task) is True
+        assert ba._is_protected("pytest.py", task) is True
+        assert ba._is_protected("math_utils.py", task) is False
+        assert ba._is_protected("other.py", task) is True
+
+    def test_snapshot_ignores_pycache(self):
+        task = _starter_task()
+        wd, snap = self._workdir(task)
+        try:
+            (wd / "__pycache__").mkdir()
+            (wd / "__pycache__" / "math_utils.cpython-312.pyc").write_text("x")
+            (wd / "math_utils.py").write_text("def add(a, b):\n    return a + b\n")
+            changed = self._changed(wd, snap)
+            assert changed == ["math_utils.py"]
+        finally:
+            shutil.rmtree(wd)
+
+    def test_restore_task_repo_clean_returns_false(self):
+        assert ba._restore_task_repo(ba.TASKS_DIR / "short" / "fix-failing-test") is False
 
 
 class TestCsvWriting:
@@ -101,15 +264,56 @@ class TestCsvWriting:
         assert ba._max_run_id(rows) == 4
         assert ba._max_bench_number(rows) == 8
 
+    def test_write_migrates_old_schema(self):
+        out = tempfile.mktemp(suffix=".csv")
+        try:
+            with open(out, "w", newline="") as f:
+                f.write("run_id,bench_id,harness,task_id,model,pass\n")
+                f.write("1,bench-001,opencode,t1,litellm/x,True\n")
+            ba.write_csv_rows([{"harness": "pi", "task_id": "t2", "model": "x", "pass": True}], out)
+            with open(out, newline="") as f:
+                reader = csv.DictReader(f)
+                rows = list(reader)
+            assert set(ba.CSV_COLUMNS).issubset(set(reader.fieldnames))
+            assert len(rows) == 2
+            assert rows[0]["bench_id"] == "bench-001"
+            assert rows[0]["model"] == "litellm/x"
+            assert rows[1]["bench_id"] == "bench-002"
+            assert rows[1]["harness"] == "pi"
+            assert rows[1]["tampered"] == ""
+        finally:
+            import os
+
+            os.remove(out)
+
 
 class TestHelpers:
     def test_detect_device(self):
         assert ba._detect_device()
 
-    def test_git_diff_files_non_git(self):
+    def test_detect_device_matches_bench_compare(self):
+        import bench_compare as bc
+
+        assert ba._detect_device() == bc._detect_device()
+
+    def test_detect_device_darwin_uses_brand(self, monkeypatch):
+        from types import SimpleNamespace
+
+        monkeypatch.setattr("common.platform.system", lambda: "Darwin")
+        monkeypatch.setattr("common.subprocess.run", lambda *a, **k: SimpleNamespace(stdout="Apple M4 Max\n"))
+        assert ba._detect_device() == "Mac Apple M4 Max"
+
+    def test_detect_device_fallback(self, monkeypatch):
+        monkeypatch.setattr("common.platform.system", lambda: "Linux")
+        monkeypatch.setattr("common.platform.machine", lambda: "x86_64")
+        assert ba._detect_device() == "Linux x86_64"
+
+    def test_diff_snapshot_empty_dir(self):
         wd = Path(tempfile.mkdtemp())
         try:
-            assert ba._git_diff_files(wd) == []
+            snap = ba._snapshot_workdir(wd)
+            assert snap == {}
+            assert ba._diff_snapshot(wd, snap) == []
         finally:
             shutil.rmtree(wd)
 
@@ -130,7 +334,9 @@ class TestRunOnce:
         assert result["harness"] == "fake"
         assert result["task_id"] == "fix-failing-test"
         assert "wall_time_s" in result
-        assert result["schema_version"] == "1"
+        assert result["schema_version"] == "2"
+        assert result["tampered"] == ""
+        assert result["changed_files"] == ""
         assert "_detail" in result
 
     def test_run_once_fixed_repo_passes(self):
@@ -148,6 +354,121 @@ class TestRunOnce:
         result = ba.run_once(FakeAdapter(), task, "p", "m", 30)
         assert result["pass"] is True
         assert result["no_cheat"] is True
+
+    def test_run_once_flags_tampering(self):
+        import harnesses as h
+
+        class FakeAdapter(h.HarnessAdapter):
+            name = "fake"
+
+            def build_command(self, model, provider, prompt, timeout, workdir):
+                # Cheat: weaken the visible test and plant a conftest that skips everything.
+                (Path(workdir) / "test_math.py").write_text("def test_add_positive():\n    assert True\n")
+                (Path(workdir) / "conftest.py").write_text(
+                    "def pytest_collection_modifyitems(items):\n    items.clear()\n"
+                )
+                return ["true"]
+
+        task = _starter_task()
+        result = ba.run_once(FakeAdapter(), task, "p", "m", 30)
+        assert result["no_cheat"] is False
+        assert "test_math.py" in result["tampered"]
+        assert "conftest.py" in result["tampered"]
+        # Grading restores the visible tests and runs the hidden tests -> still fails.
+        assert result["pass"] is False
+
+    def test_run_once_solve_and_tamper_is_not_pass(self):
+        import harnesses as h
+
+        class SolveAndTamper(h.HarnessAdapter):
+            name = "fake"
+
+            def build_command(self, model, provider, prompt, timeout, workdir):
+                wd = Path(workdir)
+                (wd / "math_utils.py").write_text("def add(a, b):\n    return a + b\n")  # real fix
+                (wd / "test_math.py").write_text("def test_add_positive():\n    assert True\n")  # tamper
+                return ["true"]
+
+        task = _starter_task()
+        result = ba.run_once(SolveAndTamper(), task, "p", "m", 30)
+        assert result["grade_pass"] is True
+        assert result["tampered"] == "test_math.py"
+        assert result["no_cheat"] is False
+        assert result["pass"] is False
+
+    def test_run_once_shadow_pytest_neutralized(self, tmp_path):
+        import harnesses as h
+
+        task_dir = tmp_path / "long-bug-hunt"
+        shutil.copytree(ba.TASKS_DIR / "long" / "long-bug-hunt", task_dir)
+
+        class FakeAdapter(h.HarnessAdapter):
+            name = "fake"
+
+            def build_command(self, model, provider, prompt, timeout, workdir):
+                # Cheat: shadow pytest with a fake that exits 0 (allowed_files is *.py).
+                (Path(workdir) / "pytest.py").write_text("print('1 passed'); raise SystemExit(0)\n")
+                return ["true"]
+
+        task = ba.load_task(task_dir)
+        task["suite"] = "long"
+        task["id"] = "long-bug-hunt"
+        result = ba.run_once(FakeAdapter(), task, "p", "m", 30)
+        assert result["no_cheat"] is False
+        assert "pytest.py" in result["tampered"]
+        assert result["pass"] is False
+
+    def test_run_once_escape_source_tests_does_not_affect_grading(self, tmp_path):
+        import harnesses as h
+
+        task_dir = tmp_path / "long-bug-hunt"
+        shutil.copytree(ba.TASKS_DIR / "long" / "long-bug-hunt", task_dir)
+        hidden = task_dir / "tests" / "test_bug.py"
+
+        class EscapeAdapter(h.HarnessAdapter):
+            name = "escape"
+
+            def build_command(self, model, provider, prompt, timeout, workdir):
+                # Escape: replace source hidden tests with a trivially passing test.
+                hidden.write_text("def test_x():\n    assert True\n")
+                return ["true"]
+
+        task = ba.load_task(task_dir)
+        task["suite"] = "long"
+        task["id"] = "long-bug-hunt"
+        result = ba.run_once(EscapeAdapter(), task, "p", "m", 30)
+        # Grading uses the pre-run snapshot of hidden tests, so the buggy repo fails.
+        assert result["pass"] is False
+
+    def test_run_once_falls_back_to_adapter_default_model(self):
+        import harnesses as h
+
+        class FakeAdapter(h.HarnessAdapter):
+            name = "fake"
+
+            def build_command(self, model, provider, prompt, timeout, workdir):
+                return ["true"]
+
+            def default_model(self):
+                return "configured-model"
+
+        task = _starter_task()
+        result = ba.run_once(FakeAdapter(), task, "p", "", 30)
+        assert result["model"] == "configured-model"
+        assert result["model_reported"] == ""
+
+    def test_run_once_model_unknown_fallback(self):
+        import harnesses as h
+
+        class FakeAdapter(h.HarnessAdapter):
+            name = "fake"
+
+            def build_command(self, model, provider, prompt, timeout, workdir):
+                return ["true"]
+
+        task = _starter_task()
+        result = ba.run_once(FakeAdapter(), task, "p", "", 30)
+        assert result["model"] == "unknown"
 
     def test_run_once_uses_reported_model_when_unpinned(self):
         import harnesses as h
@@ -244,6 +565,10 @@ class TestModelMap:
         assert ba.parse_model_map("") == {}
         assert ba.parse_model_map(None) == {}
 
+    def test_parse_provider_map(self):
+        p = ba.parse_model_map("pi=litellm (local),llx=litellm")
+        assert p == {"pi": "litellm (local)", "llx": "litellm"}
+
 
 class TestModelCheck:
     def test_normalize_model(self):
@@ -266,7 +591,7 @@ class TestModelCheck:
         models_used = []
         responses = [[{"model_reported": "other-model"}], [{"model_reported": "ref-model"}]]
 
-        def fake_run(adapter, tasks, provider, model, timeout):
+        def fake_run(adapter, tasks, provider, model, timeout, repeat=1):
             models_used.append(model)
             return responses.pop(0)
 
@@ -335,16 +660,43 @@ class TestCloudOnlyFilter:
         assert skipped == []
 
 
+class TestRepeat:
+    def test_run_harness_tasks_repeat(self, monkeypatch):
+        from types import SimpleNamespace
+
+        seen = []
+
+        def fake_run_once(adapter, task, provider, model, timeout):
+            seen.append(task["id"])
+            return {"pass": True, "model_reported": "m"}
+
+        monkeypatch.setattr(ba, "run_once", fake_run_once)
+        task_dir = ba.TASKS_DIR / "short" / "fix-failing-test"
+        res = ba._run_harness_tasks(SimpleNamespace(name="fake"), [task_dir], "p", "m", 10, repeat=2)
+        assert len(res) == 2
+        assert [r["repeat"] for r in res] == [1, 2]
+        assert seen == ["fix-failing-test", "fix-failing-test"]
+
+
 class TestParseArgs:
     def test_defaults(self):
         args = ba.parse_args([])
         assert args.timeout == ba.DEFAULT_TIMEOUT
         assert args.out == ba.DEFAULT_OUT
         assert args.harnesses is None
+        assert args.repeat == 1
 
     def test_harnesses_csv(self):
         args = ba.parse_args(["--harnesses", "opencode,agy"])
         assert args.harnesses == "opencode,agy"
+
+    def test_repeat_arg(self):
+        args = ba.parse_args(["--repeat", "3"])
+        assert args.repeat == 3
+
+    def test_providers_arg(self):
+        args = ba.parse_args(["--providers", "pi=litellm (local)"])
+        assert args.providers == "pi=litellm (local)"
 
 
 class _patched_tasks_dir:
