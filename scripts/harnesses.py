@@ -474,7 +474,13 @@ def _extract_usage(stdout):
     Handles the observed schemas:
       - pi / omp : ``message_end`` assistant events -> ``message.usage``
       - opencode : ``step_finish`` events -> ``part.tokens``
-      - generic   : any nested dict with known usage keys (e.g. agy)
+      - llx      : ``turn`` events -> per-turn token counts
+      - generic  : any nested dict with known usage keys (e.g. agy)
+
+    Normalization: ``input_tokens`` is ALWAYS non-cached prompt tokens and
+    ``cache_read`` is cached prompt tokens, so total prompt = input_tokens +
+    cache_read. pi/omp/opencode report input excluding cache; llx and agy
+    include cache in input, so their cache portion is subtracted here.
 
     Returns {} when nothing is found. Raw stdout is retained by the caller.
     """
@@ -506,19 +512,24 @@ def _extract_usage(stdout):
     if step_usages:
         return _sum_usage(step_usages)
 
-    # 3. llx: 'turn' events carry per-turn token counts.
+    # 3. llx: 'turn' events carry per-turn token counts. input_tokens includes
+    #    cached_tokens, so subtract to normalize to non-cached input.
     turn_usages = []
     for ev in events:
         if isinstance(ev, dict) and ev.get("type") == "turn" and "input_tokens" in ev:
-            turn_usages.append(_norm_usage(ev))
+            u = _norm_usage(ev)
+            u["input_tokens"] = max(0, u["input_tokens"] - u["cache_read"])
+            turn_usages.append(u)
     if turn_usages:
         return _sum_usage(turn_usages)
 
-    # 4. generic fallback (agy and plain JSON usage dicts).
+    # 4. generic fallback (agy and plain JSON usage dicts). agy's input_tokens
+    #    includes cache reads, so subtract to normalize to non-cached input.
     generic = []
     for ev in events:
         u = _find_usage(ev)
         if u:
+            u["input_tokens"] = max(0, u["input_tokens"] - u["cache_read"])
             generic.append(u)
     return _sum_usage(generic) if generic else {}
 

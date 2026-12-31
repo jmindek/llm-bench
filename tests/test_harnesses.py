@@ -158,15 +158,29 @@ class TestTelemetryParsing:
             ]
         )
         u = h._extract_usage(out)
-        assert u["input_tokens"] == 140
+        # input_tokens normalized to non-cached: (100-50) + (40-30)
+        assert u["input_tokens"] == 60
         assert u["output_tokens"] == 15
         assert u["cache_read"] == 80
 
     def test_extract_usage_agy_keys(self):
         out = '{"status":"SUCCESS","usage":{"input_tokens":17608,"output_tokens":4,"thinking_tokens":0,"cache_read_tokens":9672,"total_tokens":17612}}'
         u = h._extract_usage(out)
-        assert u["input_tokens"] == 17608
+        # input_tokens normalized to non-cached: 17608 - 9672
+        assert u["input_tokens"] == 7936
         assert u["output_tokens"] == 4
+        assert u["cache_read"] == 9672
+
+    def test_input_tokens_normalized_non_cached(self):
+        # pi/omp/opencode already exclude cache from input -> unchanged
+        pi = '{"type":"message_end","message":{"role":"assistant","usage":{"input":18,"output":15,"cacheRead":8384}}}'
+        u = h._extract_usage(pi)
+        assert u["input_tokens"] == 18
+        assert u["cache_read"] == 8384
+        # agy/llx include cache in input -> subtracted
+        agy = '{"usage":{"input_tokens":17608,"output_tokens":4,"cache_read_tokens":9672}}'
+        u = h._extract_usage(agy)
+        assert u["input_tokens"] == 7936
         assert u["cache_read"] == 9672
 
     def test_extract_usage_pi_omp_message_end(self):
