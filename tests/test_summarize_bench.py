@@ -149,6 +149,9 @@ class TestSummarizeRows:
 
 
 class TestWriteSummary:
+    def test_default_output_name(self):
+        assert sb.DEFAULT_OUT.name == "agent-benchmark-summary.csv"
+
     def test_write_summary_columns(self, tmp_path):
         rows = [_row("a"), _row("b"), _row("c")]
         summary = sb.summarize_rows(rows)

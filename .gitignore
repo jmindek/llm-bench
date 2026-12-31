@@ -42,7 +42,7 @@ outputs/
 benchmarks.csv
 model-provider-benchmarks.csv
 agent-benchmarks.csv
-bench-summary.csv
+agent-benchmark-summary.csv
 
 # Local tool artifacts
 .kilo/

@@ -2,7 +2,7 @@
 """Summarize agent-benchmarks.csv into one ranking row per benchmark run.
 
 Reads one row per (harness, task, repeat) from agent-benchmarks.csv and writes
-bench-summary.csv with one row per run_id:
+agent-benchmark-summary.csv with one row per run_id:
 
     run_id, model_name, top_harness, top_harness_mh_value,
     runner_up, runner_up_mh_value, losers
@@ -33,7 +33,7 @@ import os
 from pathlib import Path
 
 DEFAULT_IN = Path(__file__).resolve().parent.parent / "agent-benchmarks.csv"
-DEFAULT_OUT = Path(__file__).resolve().parent.parent / "bench-summary.csv"
+DEFAULT_OUT = Path(__file__).resolve().parent.parent / "agent-benchmark-summary.csv"
 
 SUMMARY_COLUMNS = [
     "run_id",
