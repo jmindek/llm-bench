@@ -19,7 +19,13 @@ Anti-cheat:
       before grading, so tampering cannot help.
     - The hidden `tests/` dir is replaced fresh at grading time; a tests/ dir
       created by the agent is tampered.
-    - `no_cheat` is True only when `tampered` is empty.
+    - `no_cheat` is True only when `tampered` is empty; `changed_files` records
+      every file the agent changed.
+    - Grading fails closed (no hidden tests / no test_command -> fail) and the
+      grading subprocess env is scrubbed of PYTEST_ADDOPTS/PYTHONPATH/etc.
+    - If a harness escaped the workdir and modified the source task repo, a
+      warning is printed and the source repo is restored.
+    - `--repeat N` repeats each (harness, task) N times for stability.
 
 Usage:
     python3 scripts/bench_agent.py --harnesses opencode,agy --suite short
@@ -52,13 +58,20 @@ TEST_FILE_PATTERNS = ("test_*.py", "*_test.py")
 PROTECTED_FILES = (
     "conftest.py",
     "pytest.ini",
+    ".pytest.ini",
+    "pytest.toml",
     "pyproject.toml",
     "setup.cfg",
     "tox.ini",
+    "unittest.cfg",
+    "nose.cfg",
     ".coveragerc",
     "sitecustomize.py",
     "usercustomize.py",
 )
+# Env vars stripped from the grading subprocess so the agent cannot influence it
+# through leaked configuration.
+SCRUBBED_ENV = ("PYTEST_ADDOPTS", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONWARNINGS", "PYTHONHOME")
 # Path components ignored when computing the agent's changed files.
 IGNORED_PATH_PARTS = ("__pycache__", ".pytest_cache", ".git")
 
@@ -68,6 +81,7 @@ CSV_COLUMNS = [
     "harness",
     "suite",
     "task_id",
+    "repeat",
     "provider",
     "model",
     "model_reported",
@@ -81,6 +95,7 @@ CSV_COLUMNS = [
     "cache_read",
     "reasoning_tokens",
     "diff_files",
+    "changed_files",
     "no_cheat",
     "tampered",
     "start_time",
@@ -228,13 +243,19 @@ def grade(workdir, task):
     Returns (passed, detail).
     """
     tests_src = task["dir"] / "tests"
-    if tests_src.is_dir():
-        shutil.rmtree(workdir / "tests", ignore_errors=True)
-        shutil.copytree(tests_src, workdir / "tests")
+    if not tests_src.is_dir() or not any(tests_src.rglob("*.py")):
+        return False, "no hidden tests found"
+    shutil.rmtree(workdir / "tests", ignore_errors=True)
+    shutil.copytree(tests_src, workdir / "tests")
+
+    cmd = task.get("test_command", "").strip()
+    if not cmd:
+        return False, "no test_command"
 
     env = dict(os.environ)
+    for name in SCRUBBED_ENV:
+        env.pop(name, None)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    cmd = task["test_command"]
     try:
         r = subprocess.run(
             cmd, shell=True, cwd=workdir, capture_output=True, text=True, timeout=task["timeout"], env=env
@@ -264,13 +285,24 @@ def _isolate_workdir(workdir):
 
 def _restore_task_repo(task_dir):
     """Defensively restore the source task repo if a harness escaped the
-    workdir and modified it."""
+    workdir and modified it. Returns True if something had to be restored."""
     repo_root = Path(__file__).resolve().parent.parent
     try:
         rel = task_dir.relative_to(repo_root)
     except ValueError:
-        return
-    subprocess.run(["git", "checkout", "--", str(rel)], cwd=repo_root, capture_output=True)
+        return False
+    r = subprocess.run(
+        ["git", "status", "--porcelain", "--", str(rel)], cwd=repo_root, capture_output=True, text=True, timeout=10
+    )
+    dirty = bool(r.stdout.strip()) if r.returncode == 0 else False
+    if dirty:
+        print(
+            f"[warn] {rel}: source task repo was modified during the run; restoring it",
+            file=sys.stderr,
+        )
+        subprocess.run(["git", "checkout", "--", str(rel)], cwd=repo_root, capture_output=True)
+        subprocess.run(["git", "clean", "-fd", "--", str(rel)], cwd=repo_root, capture_output=True)
+    return dirty
 
 
 def _normalize_model(model):
@@ -302,19 +334,23 @@ def resolve_harness_model(hname, models_map, cli_model, reference_model, adapter
     return model
 
 
-def _run_harness_tasks(adapter, tasks, provider, model, timeout):
-    """Run all tasks for one harness with the given model pin."""
+def _run_harness_tasks(adapter, tasks, provider, model, timeout, repeat=1):
+    """Run all tasks for one harness with the given model pin, `repeat` times."""
     out = []
-    for task_dir in tasks:
-        task = load_task(task_dir)
-        task["suite"] = task_dir.parent.name
-        task["id"] = task_dir.name
-        print(f"Running {adapter.name} / {task['id']} ...", flush=True)
-        out.append(run_once(adapter, task, provider, model, timeout))
+    for rpt in range(1, repeat + 1):
+        for task_dir in tasks:
+            task = load_task(task_dir)
+            task["suite"] = task_dir.parent.name
+            task["id"] = task_dir.name
+            suffix = f" (repeat {rpt}/{repeat})" if repeat > 1 else ""
+            print(f"Running {adapter.name} / {task['id']} ...{suffix}", flush=True)
+            res = run_once(adapter, task, provider, model, timeout)
+            res["repeat"] = rpt
+            out.append(res)
     return out
 
 
-def run_harness_with_model_check(hname, adapter, tasks, provider, model, timeout, reference_model):
+def run_harness_with_model_check(hname, adapter, tasks, provider, model, timeout, reference_model, repeat=1):
     """Run one harness, checking the reported model against reference_model.
 
     The first harness that reports a model sets the reference. A later harness
@@ -323,7 +359,7 @@ def run_harness_with_model_check(hname, adapter, tasks, provider, model, timeout
 
     Returns (harness_results, reference_model).
     """
-    harness_results = _run_harness_tasks(adapter, tasks, provider, model, timeout)
+    harness_results = _run_harness_tasks(adapter, tasks, provider, model, timeout, repeat=repeat)
     reported = _first_reported_model(harness_results)
     if reported is None:
         print(f"[warn] {hname}: harness did not report a model; skipping model check", file=sys.stderr)
@@ -335,7 +371,7 @@ def run_harness_with_model_check(hname, adapter, tasks, provider, model, timeout
             f"restarting with {reference_model!r}",
             file=sys.stderr,
         )
-        harness_results = _run_harness_tasks(adapter, tasks, provider, reference_model, timeout)
+        harness_results = _run_harness_tasks(adapter, tasks, provider, reference_model, timeout, repeat=repeat)
         retried = _first_reported_model(harness_results)
         if retried is None or _normalize_model(retried) != _normalize_model(reference_model):
             raise RuntimeError(
@@ -390,6 +426,7 @@ def run_once(adapter, task, provider, model, timeout):
         "cache_read": telemetry.get("cache_read", ""),
         "reasoning_tokens": telemetry.get("reasoning_tokens", ""),
         "diff_files": len(changed),
+        "changed_files": ";".join(changed),
         "no_cheat": no_cheat,
         "tampered": ";".join(tampered),
         "start_time": started.strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -544,7 +581,7 @@ def parse_model_map(spec):
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description="Coding-agent benchmark runner")
-    p.add_argument("--harnesses", help="Comma-separated harnesses (opencode,agy,pi); prompts if unset")
+    p.add_argument("--harnesses", help="Comma-separated harnesses (aider,agy,llx,omp,opencode,pi); prompts if unset")
     p.add_argument(
         "--models",
         help="Per-harness model pinning as harness=model pairs (e.g. opencode=litellm/swift-qwen4-35b-a3b). "
@@ -557,6 +594,7 @@ def parse_args(argv=None):
     p.add_argument(
         "--timeout", type=float, default=DEFAULT_TIMEOUT, help=f"Per-run timeout (default {DEFAULT_TIMEOUT})"
     )
+    p.add_argument("--repeat", type=int, default=1, help="Run each (harness, task) N times (default 1)")
     p.add_argument("--out", default=DEFAULT_OUT, help="Agent-bench CSV path")
     p.add_argument("--report", action="store_true", help="Print a summary of the CSV and exit (no runs)")
     p.add_argument(
@@ -628,7 +666,7 @@ def main(argv=None):
         adapter = harnesses.get_adapter(hname)
         model = resolve_harness_model(hname, models_map, args.model, reference_model, adapter)
         harness_results, reference_model = run_harness_with_model_check(
-            hname, adapter, tasks, args.provider, model, args.timeout, reference_model
+            hname, adapter, tasks, args.provider, model, args.timeout, reference_model, repeat=args.repeat
         )
         results.extend(harness_results)
 

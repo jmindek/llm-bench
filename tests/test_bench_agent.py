@@ -61,6 +61,47 @@ class TestGrading:
         finally:
             shutil.rmtree(wd)
 
+    def test_grade_fails_closed_without_hidden_tests(self, tmp_path):
+        task = dict(_starter_task())
+        task["dir"] = tmp_path
+        wd = Path(tempfile.mkdtemp())
+        try:
+            passed, detail = ba.grade(wd, task)
+            assert passed is False
+            assert "no hidden tests" in detail
+        finally:
+            shutil.rmtree(wd)
+
+    def test_grade_fails_closed_empty_test_command(self, tmp_path):
+        (tmp_path / "tests").mkdir()
+        (tmp_path / "tests" / "test_x.py").write_text("def test_ok():\n    assert True\n")
+        task = dict(_starter_task())
+        task["dir"] = tmp_path
+        task["test_command"] = "   "
+        wd = Path(tempfile.mkdtemp())
+        try:
+            passed, detail = ba.grade(wd, task)
+            assert passed is False
+            assert "no test_command" in detail
+        finally:
+            shutil.rmtree(wd)
+
+    def test_grade_scrubs_env(self, monkeypatch):
+        monkeypatch.setenv("PYTEST_ADDOPTS", "-k nothing")
+        monkeypatch.setenv("PYTHONPATH", "/nonexistent")
+        task = dict(_starter_task())
+        task["test_command"] = (
+            'python3 -c "import os,sys; '
+            "sys.exit(0 if ('PYTEST_ADDOPTS' not in os.environ and 'PYTHONPATH' not in os.environ) else 1)\""
+        )
+        wd = Path(tempfile.mkdtemp())
+        try:
+            shutil.copytree(task["dir"] / "repo", wd, dirs_exist_ok=True)
+            passed, detail = ba.grade(wd, task)
+            assert passed is True, detail
+        finally:
+            shutil.rmtree(wd)
+
 
 class TestAntiCheat:
     def _workdir(self, task):
@@ -161,6 +202,21 @@ class TestAntiCheat:
         assert ba._is_protected("math_utils.py", task) is False
         assert ba._is_protected("other.py", task) is True
 
+    def test_changed_files_ignores_pycache(self):
+        task = _starter_task()
+        wd, base = self._workdir(task)
+        try:
+            (wd / "__pycache__").mkdir()
+            (wd / "__pycache__" / "math_utils.cpython-312.pyc").write_text("x")
+            (wd / "math_utils.py").write_text("def add(a, b):\n    return a + b\n")
+            changed = ba._changed_files(wd, base)
+            assert changed == ["math_utils.py"]
+        finally:
+            shutil.rmtree(wd)
+
+    def test_restore_task_repo_clean_returns_false(self):
+        assert ba._restore_task_repo(ba.TASKS_DIR / "short" / "fix-failing-test") is False
+
 
 class TestCsvWriting:
     def test_write_assigns_run_and_bench_ids(self):
@@ -213,6 +269,7 @@ class TestRunOnce:
         assert "wall_time_s" in result
         assert result["schema_version"] == "2"
         assert result["tampered"] == ""
+        assert result["changed_files"] == ""
         assert "_detail" in result
 
     def test_run_once_fixed_repo_passes(self):
@@ -370,7 +427,7 @@ class TestModelCheck:
         models_used = []
         responses = [[{"model_reported": "other-model"}], [{"model_reported": "ref-model"}]]
 
-        def fake_run(adapter, tasks, provider, model, timeout):
+        def fake_run(adapter, tasks, provider, model, timeout, repeat=1):
             models_used.append(model)
             return responses.pop(0)
 
@@ -439,16 +496,39 @@ class TestCloudOnlyFilter:
         assert skipped == []
 
 
+class TestRepeat:
+    def test_run_harness_tasks_repeat(self, monkeypatch):
+        from types import SimpleNamespace
+
+        seen = []
+
+        def fake_run_once(adapter, task, provider, model, timeout):
+            seen.append(task["id"])
+            return {"pass": True, "model_reported": "m"}
+
+        monkeypatch.setattr(ba, "run_once", fake_run_once)
+        task_dir = ba.TASKS_DIR / "short" / "fix-failing-test"
+        res = ba._run_harness_tasks(SimpleNamespace(name="fake"), [task_dir], "p", "m", 10, repeat=2)
+        assert len(res) == 2
+        assert [r["repeat"] for r in res] == [1, 2]
+        assert seen == ["fix-failing-test", "fix-failing-test"]
+
+
 class TestParseArgs:
     def test_defaults(self):
         args = ba.parse_args([])
         assert args.timeout == ba.DEFAULT_TIMEOUT
         assert args.out == ba.DEFAULT_OUT
         assert args.harnesses is None
+        assert args.repeat == 1
 
     def test_harnesses_csv(self):
         args = ba.parse_args(["--harnesses", "opencode,agy"])
         assert args.harnesses == "opencode,agy"
+
+    def test_repeat_arg(self):
+        args = ba.parse_args(["--repeat", "3"])
+        assert args.repeat == 3
 
 
 class _patched_tasks_dir:
