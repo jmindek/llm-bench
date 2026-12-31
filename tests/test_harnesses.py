@@ -82,6 +82,15 @@ class TestRun:
         assert res.ok
         assert res.telemetry["input_tokens"] == 3
 
+    def test_run_sets_pwd_env(self):
+        proc = MagicMock(returncode=0, stdout="", stderr="")
+        with patch("harnesses.subprocess.run", return_value=proc) as m:
+            h.OpenCodeAdapter().run("m", "p", "prompt", "/tmp/workdir", 30)
+        kwargs = m.call_args.kwargs
+        assert kwargs["env"]["PWD"] == "/tmp/workdir"
+        assert kwargs["env"]["OLDPWD"] == "/tmp/workdir"
+        assert kwargs["cwd"] == "/tmp/workdir"
+
     def test_run_timeout(self):
         import subprocess
 

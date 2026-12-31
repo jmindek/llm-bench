@@ -3,16 +3,19 @@
 Each adapter drives one coding-agent harness headlessly with a pinned model and
 captures telemetry. Invocations were verified against the installed CLIs:
 
-  agy       agy --print --model <m> --output-format json --print-timeout <t>
-            --dangerously-skip-permissions <prompt>
+  agy       agy --print=<prompt> --model <m> --output-format json
+            --print-timeout <t>s --dangerously-skip-permissions
   opencode  opencode run --model provider/model --format json --auto <message>
-  pi        pi --print --provider <p> --model <m> --mode json <prompt>
+  pi        pi --print --mode json --no-session --no-mcp --no-extensions
+            --model <m> [--provider <p>] <prompt>
 
-Telemetry JSON schemas differ per harness and are parsed defensively; raw stdout
-is always retained so the runner can re-parse or archive it.
+When the model is empty, --model is omitted so the harness uses its configured
+default. Telemetry JSON schemas differ per harness and are parsed defensively; raw
+stdout is always retained so the runner can re-parse or archive it.
 """
 
 import json
+import os
 import shutil
 import subprocess
 import time
@@ -57,11 +60,18 @@ class HarnessAdapter:
 
     def run(self, model, provider, prompt, workdir, timeout):
         cmd = self.build_command(model, provider, prompt, timeout, workdir)
+        # subprocess cwd= does not update the inherited PWD env var, and
+        # opencode resolves its project root from PWD -- leaving it stale makes
+        # opencode operate on the caller's repo instead of the isolated workdir.
+        env = dict(os.environ)
+        env["PWD"] = str(workdir)
+        env["OLDPWD"] = str(workdir)
         start = time.perf_counter()
         try:
             proc = subprocess.run(
                 cmd,
                 cwd=workdir,
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
