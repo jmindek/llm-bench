@@ -38,6 +38,7 @@ class HarnessRunResult:
     stderr: str
     timed_out: bool = False
     telemetry: dict = field(default_factory=dict)
+    reported_model: str = ""
 
     @property
     def ok(self):
@@ -60,6 +61,10 @@ class HarnessAdapter:
     def parse_telemetry(self, stdout):
         """Best-effort telemetry extraction. Override per harness."""
         return {}
+
+    def parse_model(self, stdout):
+        """Model id the harness reports it used, or None if it reports none."""
+        return None
 
     def run(self, model, provider, prompt, workdir, timeout):
         cmd = self.build_command(model, provider, prompt, timeout, workdir)
@@ -105,6 +110,7 @@ class HarnessAdapter:
     def run_with_telemetry(self, model, provider, prompt, workdir, timeout):
         result = self.run(model, provider, prompt, workdir, timeout)
         result.telemetry = self.parse_telemetry(result.stdout)
+        result.reported_model = self.parse_model(result.stdout) or ""
         return result
 
 
@@ -182,6 +188,9 @@ class PiAdapter(HarnessAdapter):
     def parse_telemetry(self, stdout):
         return _extract_usage(stdout)
 
+    def parse_model(self, stdout):
+        return _extract_model(stdout)
+
 
 class OmpAdapter(HarnessAdapter):
     name = "omp"
@@ -213,6 +222,9 @@ class OmpAdapter(HarnessAdapter):
 
     def parse_telemetry(self, stdout):
         return _extract_usage(stdout)
+
+    def parse_model(self, stdout):
+        return _extract_model(stdout)
 
 
 ADAPTERS = {
@@ -273,6 +285,24 @@ def _extract_usage(stdout):
         if u:
             generic.append(u)
     return _sum_usage(generic) if generic else {}
+
+
+def _extract_model(stdout):
+    """Return the model id reported by pi/omp assistant ``message_end`` events.
+
+    opencode and agy do not include a model id in their output, so this returns
+    None for them.
+    """
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        for ev in _json_candidates(line):
+            if isinstance(ev, dict) and ev.get("type") == "message_end":
+                msg = ev.get("message")
+                if isinstance(msg, dict) and msg.get("role") == "assistant" and msg.get("model"):
+                    return str(msg["model"])
+    return None
 
 
 def _norm_usage(u):

@@ -6,6 +6,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, "scripts")
 
 import bench_agent as ba
@@ -147,6 +149,42 @@ class TestRunOnce:
         assert result["pass"] is True
         assert result["no_cheat"] is True
 
+    def test_run_once_uses_reported_model_when_unpinned(self):
+        import harnesses as h
+
+        class FakePi(h.PiAdapter):
+            name = "fake"
+
+            def build_command(self, model, provider, prompt, timeout, workdir):
+                return [
+                    "python3",
+                    "-c",
+                    'import json; print(json.dumps({"type": "message_end", "message": {"role": "assistant", "model": "reported-model"}}))',
+                ]
+
+        task = _starter_task()
+        result = ba.run_once(FakePi(), task, "p", "", 30)
+        assert result["model"] == "reported-model"
+        assert result["model_reported"] == "reported-model"
+
+    def test_run_once_keeps_pinned_model(self):
+        import harnesses as h
+
+        class FakePi(h.PiAdapter):
+            name = "fake"
+
+            def build_command(self, model, provider, prompt, timeout, workdir):
+                return [
+                    "python3",
+                    "-c",
+                    'import json; print(json.dumps({"type": "message_end", "message": {"role": "assistant", "model": "reported-model"}}))',
+                ]
+
+        task = _starter_task()
+        result = ba.run_once(FakePi(), task, "p", "pinned-model", 30)
+        assert result["model"] == "pinned-model"
+        assert result["model_reported"] == "reported-model"
+
 
 class TestAggregation:
     def test_summarize_groups(self):
@@ -205,6 +243,49 @@ class TestModelMap:
     def test_parse_model_map_empty(self):
         assert ba.parse_model_map("") == {}
         assert ba.parse_model_map(None) == {}
+
+
+class TestModelCheck:
+    def test_normalize_model(self):
+        assert ba._normalize_model("litellm/swift-qwen4-35b-a3b") == "swift-qwen4-35b-a3b"
+        assert ba._normalize_model("swift-qwen4-35b-a3b") == "swift-qwen4-35b-a3b"
+        assert ba._normalize_model("QWEN4-35B") == "qwen4-35b"
+
+    def test_first_reported_model(self):
+        rows = [{"model_reported": ""}, {"model_reported": "m1"}, {"model_reported": "m2"}]
+        assert ba._first_reported_model(rows) == "m1"
+        assert ba._first_reported_model([{"model_reported": ""}]) is None
+
+    def test_first_harness_sets_reference(self, monkeypatch):
+        monkeypatch.setattr(ba, "_run_harness_tasks", lambda *a, **k: [{"model_reported": "swift-qwen4-35b-a3b"}])
+        res, ref = ba.run_harness_with_model_check("omp", object(), [], "", "swift-qwen4-35b-a3b", 10, None)
+        assert ref == "swift-qwen4-35b-a3b"
+        assert res[0]["model_reported"] == "swift-qwen4-35b-a3b"
+
+    def test_mismatch_restarts_with_reference(self, monkeypatch):
+        models_used = []
+        responses = [[{"model_reported": "other-model"}], [{"model_reported": "ref-model"}]]
+
+        def fake_run(adapter, tasks, provider, model, timeout):
+            models_used.append(model)
+            return responses.pop(0)
+
+        monkeypatch.setattr(ba, "_run_harness_tasks", fake_run)
+        res, ref = ba.run_harness_with_model_check("pi", object(), [], "", "other-model", 10, "ref-model")
+        assert models_used == ["other-model", "ref-model"]
+        assert ref == "ref-model"
+        assert res[0]["model_reported"] == "ref-model"
+
+    def test_mismatch_restart_failure_raises(self, monkeypatch):
+        monkeypatch.setattr(ba, "_run_harness_tasks", lambda *a, **k: [{"model_reported": "other-model"}])
+        with pytest.raises(RuntimeError):
+            ba.run_harness_with_model_check("pi", object(), [], "", "other-model", 10, "ref-model")
+
+    def test_no_model_reported_skips(self, monkeypatch, capsys):
+        monkeypatch.setattr(ba, "_run_harness_tasks", lambda *a, **k: [{"model_reported": ""}])
+        res, ref = ba.run_harness_with_model_check("opencode", object(), [], "", "litellm/x", 10, "ref-model")
+        assert ref == "ref-model"
+        assert "skipping model check" in capsys.readouterr().err
 
 
 class TestParseArgs:

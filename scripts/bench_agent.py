@@ -44,6 +44,7 @@ CSV_COLUMNS = [
     "task_id",
     "provider",
     "model",
+    "model_reported",
     "device",
     "pass",
     "exit_code",
@@ -163,6 +164,64 @@ def _restore_task_repo(task_dir):
     subprocess.run(["git", "checkout", "--", str(rel)], cwd=repo_root, capture_output=True)
 
 
+def _normalize_model(model):
+    """Strip a leading provider/ prefix and lowercase for cross-harness comparison."""
+    m = (model or "").strip()
+    if "/" in m:
+        m = m.rsplit("/", 1)[-1]
+    return m.lower()
+
+
+def _first_reported_model(results):
+    """First non-empty reported model among a harness's results, or None."""
+    for r in results:
+        if r.get("model_reported"):
+            return r["model_reported"]
+    return None
+
+
+def _run_harness_tasks(adapter, tasks, provider, model, timeout):
+    """Run all tasks for one harness with the given model pin."""
+    out = []
+    for task_dir in tasks:
+        task = load_task(task_dir)
+        task["suite"] = task_dir.parent.name
+        task["id"] = task_dir.name
+        print(f"Running {adapter.name} / {task['id']} ...", flush=True)
+        out.append(run_once(adapter, task, provider, model, timeout))
+    return out
+
+
+def run_harness_with_model_check(hname, adapter, tasks, provider, model, timeout, reference_model):
+    """Run one harness, checking the reported model against reference_model.
+
+    The first harness that reports a model sets the reference. A later harness
+    reporting a different model is restarted once with the reference model; if
+    it still does not report the reference model, raise RuntimeError.
+
+    Returns (harness_results, reference_model).
+    """
+    harness_results = _run_harness_tasks(adapter, tasks, provider, model, timeout)
+    reported = _first_reported_model(harness_results)
+    if reported is None:
+        print(f"[warn] {hname}: harness did not report a model; skipping model check", file=sys.stderr)
+    elif reference_model is None:
+        reference_model = reported
+    elif _normalize_model(reported) != _normalize_model(reference_model):
+        print(
+            f"[warn] {hname}: reported model {reported!r} differs from {reference_model!r}; "
+            f"restarting with {reference_model!r}",
+            file=sys.stderr,
+        )
+        harness_results = _run_harness_tasks(adapter, tasks, provider, reference_model, timeout)
+        retried = _first_reported_model(harness_results)
+        if retried is None or _normalize_model(retried) != _normalize_model(reference_model):
+            raise RuntimeError(
+                f"{hname}: model mismatch after restart (reported {retried!r}, expected {reference_model!r})"
+            )
+    return harness_results, reference_model
+
+
 def run_once(adapter, task, provider, model, timeout):
     """Run one (harness, task) in an isolated temp dir; return a result dict."""
     workdir = Path(tempfile.mkdtemp(prefix=f"agentbench-{adapter.name}-"))
@@ -182,6 +241,7 @@ def run_once(adapter, task, provider, model, timeout):
     passed, detail = grade(workdir, task)
     no_cheat = _no_cheat(workdir, task, diff_files) and not tests_touched
     telemetry = result.telemetry
+    reported_model = getattr(result, "reported_model", "")
 
     _restore_task_repo(task["dir"])
     shutil.rmtree(workdir, ignore_errors=True)
@@ -191,7 +251,10 @@ def run_once(adapter, task, provider, model, timeout):
         "suite": task.get("suite", ""),
         "task_id": task.get("id", ""),
         "provider": provider,
-        "model": model,
+        # When no model was pinned on the command line, surface the model the
+        # harness reported using (message_end.message.model).
+        "model": model or reported_model,
+        "model_reported": reported_model,
         "device": _detect_device(),
         "pass": passed,
         "exit_code": result.exit_code,
@@ -413,15 +476,14 @@ def main(argv=None):
 
     models_map = parse_model_map(args.models)
     results = []
+    reference_model = None
     for hname in harness_names:
         adapter = harnesses.get_adapter(hname)
         model = models_map.get(hname, args.model)
-        for task_dir in tasks:
-            task = load_task(task_dir)
-            task["suite"] = task_dir.parent.name
-            task["id"] = task_dir.name
-            print(f"Running {hname} / {task['id']} ...", flush=True)
-            results.append(run_once(adapter, task, args.provider, model, args.timeout))
+        harness_results, reference_model = run_harness_with_model_check(
+            hname, adapter, tasks, args.provider, model, args.timeout, reference_model
+        )
+        results.extend(harness_results)
 
     if not results:
         print("No runs completed.", file=sys.stderr)

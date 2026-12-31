@@ -123,6 +123,36 @@ class TestTelemetryParsing:
         assert u["reasoning_tokens"] == 10
 
 
+class TestModelExtraction:
+    def test_extract_model_pi_omp(self):
+        out = '{"type":"message_end","message":{"role":"assistant","model":"swift-qwen4-35b-a3b"}}'
+        assert h._extract_model(out) == "swift-qwen4-35b-a3b"
+
+    def test_extract_model_none_when_absent(self):
+        assert h._extract_model('{"type":"step_finish","part":{"tokens":{"input":1}}}') is None
+        assert h._extract_model('{"status":"SUCCESS","usage":{"input_tokens":1}}') is None
+
+    def test_pi_omp_parse_model(self):
+        out = '{"type":"message_end","message":{"role":"assistant","model":"m1"}}'
+        assert h.PiAdapter().parse_model(out) == "m1"
+        assert h.OmpAdapter().parse_model(out) == "m1"
+
+    def test_opencode_agy_parse_model_none(self):
+        out = '{"type":"step_finish","part":{"tokens":{"input":1}}}'
+        assert h.OpenCodeAdapter().parse_model(out) is None
+        assert h.AgyAdapter().parse_model(out) is None
+
+    def test_run_with_telemetry_sets_reported_model(self):
+        proc = MagicMock(
+            returncode=0,
+            stdout='{"type":"message_end","message":{"role":"assistant","model":"m1","usage":{"input":1,"output":2}}}',
+            stderr="",
+        )
+        with patch("harnesses.subprocess.run", return_value=proc):
+            res = h.PiAdapter().run_with_telemetry("m1", "", "prompt", ".", 30)
+        assert res.reported_model == "m1"
+
+
 class TestRun:
     def test_run_success(self):
         proc = MagicMock(returncode=0, stdout='{"input_tokens": 3}', stderr="")
