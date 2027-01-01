@@ -18,7 +18,7 @@ A cache hit shows ttft ~0.4s and pp inflated to 20k+ tok/s — that's NOT real p
 """
 
 import argparse
-import random
+import os
 import sys
 from pathlib import Path
 
@@ -31,17 +31,12 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Benchmark prefill and generation throughput.")
     parser.add_argument("url", help="API endpoint URL")
     parser.add_argument("model", help="Model name")
-    parser.add_argument("api_key", help="API key")
+    parser.add_argument(
+        "api_key", nargs="?", default=os.environ.get("OPENAI_API_KEY"), help="API key (default: $OPENAI_API_KEY)"
+    )
     parser.add_argument("ctx", type=int, help="Target context length in tokens")
     args = parser.parse_args(argv)
     return args.url, args.model, args.api_key, args.ctx
-
-
-def build_prompt(ctx_tokens):
-    """Build a filler prompt approximating ctx_tokens, with a random prefix to defeat prefix caching."""
-    filler = "Word. " * (ctx_tokens // 6)
-    prefix = f"-seed-{random.randint(0, 100000)}"
-    return f"{prefix} Here is a long context: {filler}"
 
 
 def calc_rates(ttft, pt, ct, first_delta, last_delta, total):
@@ -61,7 +56,7 @@ def calc_rates(ttft, pt, ct, first_delta, last_delta, total):
 def main():
     """Run the benchmark and print results."""
     URL, MODEL, API_KEY, CTX = parse_args()
-    prompt = build_prompt(CTX)
+    prompt = common.build_prompt(CTX)
     ttft, pt, ct, total, first_delta, last_delta = common.stream_once(common.MAX_TOKENS, URL, MODEL, API_KEY, prompt)
     pp, tg, _dec = calc_rates(ttft, pt, ct, first_delta, last_delta, total)
 

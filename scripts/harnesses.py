@@ -53,6 +53,16 @@ class HarnessRunResult:
         return self.exit_code == 0 and not self.timed_out
 
 
+def _resolve_binary(name, fallback=None):
+    """Return the executable path: PATH lookup first, fallback only if the file exists."""
+    path = shutil.which(name)
+    if path:
+        return path
+    if fallback and os.path.isfile(fallback):
+        return fallback
+    return None
+
+
 class HarnessAdapter:
     """Base class for a coding-agent harness adapter."""
 
@@ -140,7 +150,7 @@ class OpenCodeAdapter(HarnessAdapter):
     name = "opencode"
 
     def binary(self):
-        return shutil.which("opencode") or "/Users/jerrymindek/.opencode/bin/opencode"
+        return _resolve_binary("opencode", "/Users/jerrymindek/.opencode/bin/opencode")
 
     def build_command(self, model, provider, prompt, timeout, workdir):
         # opencode run pins the model as provider/model; --auto approves tools.
@@ -213,7 +223,7 @@ class AgyAdapter(HarnessAdapter):
     name = "agy"
 
     def binary(self):
-        return shutil.which("agy") or "/Users/jerrymindek/.local/bin/agy"
+        return _resolve_binary("agy", "/Users/jerrymindek/.local/bin/agy")
 
     def build_command(self, model, provider, prompt, timeout, workdir):
         # agy's --print takes the prompt as its value; attach it so --model is
@@ -272,7 +282,7 @@ class OmpAdapter(HarnessAdapter):
     name = "omp"
 
     def binary(self):
-        return shutil.which("omp") or "/opt/homebrew/bin/omp"
+        return _resolve_binary("omp", "/opt/homebrew/bin/omp")
 
     def build_command(self, model, provider, prompt, timeout, workdir):
         # omp is a pi-family agent: --print --mode json for structured output;
@@ -308,7 +318,7 @@ class AiderAdapter(HarnessAdapter):
     DEFAULT_API_BASE = "http://127.0.0.1:4000/v1"
 
     def binary(self):
-        return shutil.which("aider") or "/Users/jerrymindek/.local/bin/aider"
+        return _resolve_binary("aider", "/Users/jerrymindek/.local/bin/aider")
 
     def build_command(self, model, provider, prompt, timeout, workdir):
         # aider talks to OpenAI-compatible endpoints; we point it at the local
@@ -404,7 +414,7 @@ class LlxAdapter(HarnessAdapter):
     LOCAL_PROVIDER = "litellm"
 
     def binary(self):
-        return shutil.which("llx") or "/Users/jerrymindek/.nvm/versions/node/v24.18.0/bin/llx"
+        return _resolve_binary("llx", "/Users/jerrymindek/.nvm/versions/node/v24.18.0/bin/llx")
 
     def _write_config(self):
         """Temporary XDG config with a litellm host entry (llx has no --base-url)."""

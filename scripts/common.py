@@ -3,6 +3,7 @@
 import json
 import os
 import platform
+import random
 import subprocess
 import time
 
@@ -46,7 +47,7 @@ def build_headers(api_key):
 def stream_once(max_tokens, url, model, api_key, prompt=None):
     """Stream a single request with retry logic.
 
-    Returns (ttft, decoded_tokens, total_time, first_delta, last_delta).
+    Returns (ttft, prompt_tokens, completion_tokens, total_time, first_delta, last_delta).
     Raises RuntimeError after all retries are exhausted.
     """
     last_error = None
@@ -144,8 +145,15 @@ def random_prompt():
     if len(PROMPTS) == 1:
         return PROMPTS[0]
     choices = [p for p in PROMPTS if p != _last_prompt]
-    _last_prompt = __import__("random").choice(choices)
+    _last_prompt = random.choice(choices)
     return _last_prompt
+
+
+def build_prompt(ctx_tokens):
+    """Build a filler prompt approximating ctx_tokens, with a random prefix to defeat prefix caching."""
+    filler = "Word. " * (ctx_tokens // 6)
+    prefix = f"-seed-{random.randint(0, 100000)}"
+    return f"{prefix} Here is a long context: {filler}"
 
 
 def detect_device():

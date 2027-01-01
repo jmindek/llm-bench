@@ -258,7 +258,8 @@ def main():
         try:
             return dt.datetime.strptime(s, "%Y-%m-%d %H:%M:%S").replace(tzinfo=dt.UTC)
         except ValueError:
-            return dt.datetime.fromisoformat(s).replace(tzinfo=dt.UTC)
+            parsed = dt.datetime.fromisoformat(s)
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.UTC)
 
     start_dt, end_dt = parse(args.start), parse(args.end)
     if start_dt > end_dt:

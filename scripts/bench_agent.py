@@ -552,7 +552,12 @@ def summarize(rows):
         runs = len(grp)
         passes = sum(1 for r in grp if str(r.get("pass")) == "True")
         tampered_runs = sum(1 for r in grp if str(r.get("tampered", "")).strip())
-        wall = [float(r["wall_time_s"]) for r in grp if r.get("wall_time_s")]
+        wall = []
+        for r in grp:
+            try:
+                wall.append(float(r["wall_time_s"]))
+            except (KeyError, TypeError, ValueError):
+                pass
         total_in = _sum_int_col(grp, "input_tokens")
         total_out = _sum_int_col(grp, "output_tokens")
         total_cache = _sum_int_col(grp, "cache_read")
@@ -680,17 +685,27 @@ def parse_args(argv=None):
     return p.parse_args(argv)
 
 
+def _parse_harness_list(spec):
+    """Split a comma-separated harness list, raising on unknown names."""
+    names = [h.strip() for h in spec.split(",") if h.strip()]
+    unknown = sorted(n for n in names if n not in harnesses.ADAPTERS)
+    if unknown:
+        valid = ", ".join(sorted(harnesses.ADAPTERS))
+        raise ValueError(f"unknown harness name(s) {', '.join(unknown)}; expected one of: {valid}")
+    return names
+
+
 def _select_harnesses(arg):
     available = [n for n in harnesses.ADAPTERS if harnesses.get_adapter(n).binary()]
     if arg:
-        return [h.strip() for h in arg.split(",") if h.strip() in harnesses.ADAPTERS]
+        return _parse_harness_list(arg)
     if not available:
         return []
     print("Available harnesses: " + ", ".join(available))
     choice = input(f"Run all {len(available)} or a subset (comma list) [all]: ").strip()
     if not choice:
         return available
-    return [h.strip() for h in choice.split(",") if h.strip() in harnesses.ADAPTERS]
+    return _parse_harness_list(choice)
 
 
 def filter_cloud_only_harnesses(harness_names):
@@ -718,11 +733,11 @@ def main(argv=None):
         providers_map = parse_model_map(args.providers, "--providers", "provider")
         validate_harness_names(models_map, "--models")
         validate_harness_names(providers_map, "--providers")
+        harness_names = _select_harnesses(args.harnesses)
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         sys.exit(2)
 
-    harness_names = _select_harnesses(args.harnesses)
     if not harness_names:
         print("No harnesses available.", file=sys.stderr)
         sys.exit(1)

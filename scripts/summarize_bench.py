@@ -87,8 +87,7 @@ def _bad_events(row):
     bad = 0
     if str(row.get("tampered", "")).strip():
         bad += 1
-    no_cheat = str(row.get("no_cheat", "")).strip()
-    if no_cheat and not _truthy(no_cheat):
+    if not _truthy(row.get("no_cheat", "")):
         bad += 1
     if _truthy(row.get("timed_out")):
         bad += 1
@@ -167,13 +166,8 @@ def _speed_for_model(model_name, speeds):
         return None
     for raw in (model_name or "").split(";"):
         name = raw.strip().lower()
-        if not name:
-            continue
-        if name in speeds:
+        if name and name in speeds:
             return speeds[name]
-        matches = [v for k, v in speeds.items() if k.startswith(name) or name in k]
-        if matches:
-            return max(matches, key=lambda v: v["pp16k"])
     return None
 
 

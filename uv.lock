@@ -334,7 +334,6 @@ dependencies = [
     { name = "psycopg2-binary" },
     { name = "requests" },
     { name = "rich" },
-    { name = "ruff" },
 ]
 
 [package.dev-dependencies]
@@ -350,7 +349,6 @@ requires-dist = [
     { name = "psycopg2-binary", specifier = ">=2.9.0" },
     { name = "requests", specifier = ">=2.31.0" },
     { name = "rich", specifier = ">=13.0" },
-    { name = "ruff", specifier = ">=0.17.4" },
 ]
 
 [package.metadata.requires-dev]
