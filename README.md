@@ -272,7 +272,7 @@ harnesses in the same run; zero/missing telemetry is treated as worst. `losers` 
 ranked below the runner-up. A tampered run is not a pass (`pass = grade_pass and no_cheat`).
 
 **`model_speed` column** (model-level, not harness-specific): matched from
-`model-provider-benchmarks.csv` by model name (prefix-tolerant; best `pp_tokps_16k` row), e.g.
+`model-provider-benchmarks.csv` by exact model name (semicolon-separated names each tried), e.g.
 `Prefill 50404 tok/s, decode 218 tok/s, TTFT 0.05s. Fast prefill makes large system prompts
 cheap.`
 

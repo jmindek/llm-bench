@@ -15,6 +15,7 @@ Outputs:
 """
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -27,8 +28,12 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Benchmark TTFT and sustained decode throughput.")
     parser.add_argument("url", help="API endpoint URL")
     parser.add_argument("model", help="Model name")
-    parser.add_argument("api_key", help="API key")
-    parser.add_argument("n_decode", type=int, default=common.MAX_TOKENS, help="Number of tokens to decode (default: 400)")
+    parser.add_argument(
+        "api_key", nargs="?", default=os.environ.get("OPENAI_API_KEY"), help="API key (default: $OPENAI_API_KEY)"
+    )
+    parser.add_argument(
+        "n_decode", type=int, default=common.MAX_TOKENS, help="Number of tokens to decode (default: 400)"
+    )
     args = parser.parse_args(argv)
     return args.url, args.model, args.api_key, args.n_decode
 

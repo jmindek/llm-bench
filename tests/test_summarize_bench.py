@@ -281,13 +281,15 @@ class TestExplanation:
     def test_load_provider_speeds_missing_file(self, tmp_path):
         assert sb.load_provider_speeds(tmp_path / "missing.csv") == {}
 
-    def test_speed_for_model_exact_and_prefix(self):
+    def test_speed_for_model_exact_only(self):
         speeds = {
             "qwen-35b-hifi": {"ttft_s": 0.052, "decode_tps": 217.6, "pp16k": 50404.0, "pp32k": 97915.0},
             "swift-qwen4-35b-a3b-gsq-rco-q3_k": {"ttft_s": 0.03, "decode_tps": 243.7, "pp16k": 2146.0, "pp32k": 0.0},
         }
         assert sb._speed_for_model("qwen-35b-hifi", speeds)["pp16k"] == 50404.0
-        assert sb._speed_for_model("swift-qwen4-35b-a3b", speeds)["pp16k"] == 2146.0
+        assert sb._speed_for_model("swift-qwen4-35b-a3b-gsq-rco-q3_k", speeds)["pp16k"] == 2146.0
+        # Partial names must NOT match: fuzzy matching can attribute another model's speed.
+        assert sb._speed_for_model("swift-qwen4-35b-a3b", speeds) is None
         assert sb._speed_for_model("unknown", speeds) is None
 
 

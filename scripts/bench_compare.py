@@ -17,7 +17,6 @@ import datetime as dt
 import ipaddress
 import json
 import os
-import random
 import re
 import select
 import shutil
@@ -33,6 +32,7 @@ import requests
 # Add scripts dir to path so we can import common
 sys.path.insert(0, str(Path(__file__).parent))
 import common
+from common import build_prompt
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -770,13 +770,6 @@ def select_providers_fallback(candidates):
 # ---------------------------------------------------------------------------
 
 
-def build_prompt(ctx_tokens):
-    """Build a filler prompt approximating ctx_tokens, with a random prefix to defeat prefix caching."""
-    filler = "Word. " * (ctx_tokens // 6)
-    prefix = f"-seed-{random.randint(0, 100000)}"
-    return f"{prefix} Here is a long context: {filler}"
-
-
 def run_bench_stream(provider, decode_tokens=None):
     """Run warmup + TTFT + sustained decode benchmark.
 
@@ -1128,6 +1121,14 @@ def _detect_device():
 # ---------------------------------------------------------------------------
 
 
+def _run_timed(provider, decode_tokens, include_pp32, unload):
+    """Run one provider's tests, stamping its own wall duration on the result."""
+    start = time.perf_counter()
+    result = run_all_tests(provider, decode_tokens, include_pp32, unload)
+    result["duration"] = round(time.perf_counter() - start, 1)
+    return result
+
+
 def run_all_parallel(selected, no_progress=False, decode_tokens=None, include_pp32=True, sequential=False, unload=True):
     """Run benchmarks on all selected providers (in parallel or sequentially).
 
@@ -1156,7 +1157,7 @@ def run_all_parallel(selected, no_progress=False, decode_tokens=None, include_pp
                     futures = {}
                     for idx, p in enumerate(selected):
                         task = progress.add_task(f"Running {p.get('name', 'unknown')}...", total=None)
-                        future = executor.submit(run_all_tests, p, decode_tokens, include_pp32, unload)
+                        future = executor.submit(_run_timed, p, decode_tokens, include_pp32, unload)
                         futures[future] = (idx, p, task)
 
                     for future in as_completed(futures):
@@ -1171,14 +1172,14 @@ def run_all_parallel(selected, no_progress=False, decode_tokens=None, include_pp
             for idx, p in enumerate(selected):
                 print(f"\nRunning {p.get('name', 'unknown')}...")
                 try:
-                    results_by_index[idx] = run_all_tests(p, decode_tokens, include_pp32, unload)
+                    results_by_index[idx] = _run_timed(p, decode_tokens, include_pp32, unload)
                     print(f"  Done: {p.get('name', 'unknown')}")
                 except Exception as e:
                     print(f"  Failed: {p.get('name', 'unknown')} - {e}")
     else:
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {
-                executor.submit(run_all_tests, p, decode_tokens, include_pp32, unload): (idx, p)
+                executor.submit(_run_timed, p, decode_tokens, include_pp32, unload): (idx, p)
                 for idx, p in enumerate(selected)
             }
             for future in as_completed(futures):
@@ -1189,11 +1190,7 @@ def run_all_parallel(selected, no_progress=False, decode_tokens=None, include_pp
                     print(f"Failed {p.get('name', 'unknown')}: {e}", file=sys.stderr)
 
     total_duration = time.perf_counter() - start_time
-    results = [results_by_index[i] for i in sorted(results_by_index)]
-    for r in results:
-        r["duration"] = round(total_duration, 1)
-
-    return results, total_duration
+    return [results_by_index[i] for i in sorted(results_by_index)], total_duration
 
 
 # ---------------------------------------------------------------------------
